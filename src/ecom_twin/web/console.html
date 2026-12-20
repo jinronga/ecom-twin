@@ -69,6 +69,19 @@ body.readonly #cspForm .row button{display:none!important}
 .ask-foot{border-top:1px solid var(--line);padding:8px 10px}#askPanel #askInput{width:100%;resize:none;min-height:0;height:58px}#askPanel #askRuntime{width:auto;flex:none}
 .board-column.drop-ok{outline:2px dashed var(--accent);outline-offset:-2px}.task-card[draggable=true]{cursor:grab}.task-card.dragging{opacity:.45}.drop-line{height:3px;border-radius:2px;background:var(--accent);margin:-4px 2px}
 .detail-chat{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto;margin-bottom:10px;white-space:normal}#detailReply{width:100%;min-height:0;height:70px;resize:vertical;margin-top:6px}
+#noon .page-intro{flex-wrap:wrap}#noon .row{margin-top:8px}
+#nmStats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-block:1px solid var(--line);padding:18px 0;gap:14px;margin-bottom:20px}
+#nmStats b{display:block;font-size:25px;font-weight:550;line-height:1.3;color:var(--text);font-variant-numeric:tabular-nums}
+#nmStats>div:last-child b,.nm-good{color:var(--ok)}.nm-warn{color:var(--warn)}
+#noon .nm-table{padding:0;font-variant-numeric:tabular-nums}
+#nmTable td,#nmTable th{white-space:nowrap;vertical-align:middle}
+#nmTable td:first-child{min-width:190px;max-width:340px;white-space:normal}
+#nmTable tr:hover td{background:var(--row-hover)}
+.nm-link{padding:0;border:none;background:transparent;text-align:left;font-weight:550;font-size:13px;color:var(--text);overflow-wrap:anywhere}
+.nm-link:hover{color:var(--accent);text-decoration:underline}#nmTable small{display:block;color:var(--muted);font-size:11px}
+#nmDetail{width:min(760px,94vw);overflow-wrap:anywhere}#nmDetail .detail-grid{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
+#nmHistory{overflow:auto}#nmHistory td{white-space:nowrap}#nmHistory th{min-width:76px}
+@media(max-width:760px){#nmStats{grid-template-columns:1fr 1fr}#noon .search-box{max-width:none;order:1;flex-basis:100%}}
 </style>
 </head>
 <body>
@@ -91,6 +104,7 @@ body.readonly #cspForm .row button{display:none!important}
     <button data-tab="tasks" data-filter="attention"><span data-icon="inbox"></span>需要我处理<span class="count" id="attentionTasks">—</span></button>
     <button data-tab="listings"><span data-icon="box"></span>Listing 对比</button>
     <div class="nav-label">选品</div>
+    <button data-tab="noon"><span data-icon="chart"></span>数据中心</button>
     <button data-tab="radar"><span data-icon="search"></span>选品雷达<span id="leadCount" class="badge" hidden></span></button>
     <div class="nav-label">客户服务</div>
     <button data-tab="csDrafts"><span data-icon="inbox"></span>客服草稿</button>
@@ -260,6 +274,35 @@ body.readonly #cspForm .row button{display:none!important}
       <tbody id="runtimeRows"></tbody></table></div>
   </section>
 
+  <section id="noon" hidden>
+    <div class="page-intro">
+      <div><div class="eyebrow">NOON · 市场数据</div><h2>商品观察</h2><p id="nmBook"></p></div>
+      <div class="row">
+        <button class="btn" id="nmTemplate" disabled>下载模板</button>
+        <input type="file" id="nmFile" accept=".csv,text/csv" hidden>
+        <button class="btn primary owner-only" id="nmImport">导入 CSV</button>
+      </div>
+    </div>
+    <div id="nmNotice" hidden class="role-banner" role="status"></div>
+    <div class="toolbar">
+      <select id="nmRegion" aria-label="站点"><option value="SA">沙特 · SAR</option><option value="AE">阿联酋 · AED</option></select>
+      <select id="nmCategory" aria-label="类目"><option value="">全部类目</option></select>
+      <div class="search-box"><span data-icon="search"></span><input id="nmKeyword" type="search" placeholder="商品、SKU、关键词或来源" aria-label="搜索商品"></div>
+      <span class="spacer"></span>
+      <select id="nmSort" aria-label="商品排序"><option value="date">最近采样</option><option value="gain">排名提升最多</option><option value="reviews">评价增量最多</option><option value="rank">类目排名靠前</option><option value="margin">预期毛利率最高</option><option value="score">选品分最高</option></select>
+    </div>
+    <div id="nmStats"></div>
+    <div class="card nm-table">
+      <table id="nmTable" hidden><thead><tr><th>商品 / 来源</th><th>本币售价</th><th>类目排名</th><th>评分 / 评价数</th><th>预估销量</th><th>预期毛利率</th><th>选品分</th><th>采样日期</th></tr></thead><tbody id="nmRows"></tbody></table>
+      <div class="empty" id="nmEmpty">正在读取商品库…</div>
+    </div>
+    <div class="row"><span id="nmPage" class="meta"></span><span class="spacer"></span><button class="btn" id="nmPrev">上一页</button><button class="btn" id="nmNext">下一页</button></div>
+    <p class="meta">每个 SKU 按来源分别展示。变化量对比同一来源的上次采样，排名提升显示为正数。点击品名查看成本、历史和线索操作。</p>
+    <dialog id="nmDetail" aria-labelledby="nmTitle">
+      <div class="dialog-head"><span id="nmTitle"></span><button class="btn" data-close="nmDetail">关闭</button></div>
+      <div class="dialog-body" id="nmBody"></div>
+    </dialog>
+  </section>
   <section id="radar" hidden>
     <p class="hint">雷达按你定的时间去看市场（下拉词、节日），代码先比对；没有新动静就安静记一笔，有信号才叫分身分析，写成线索放进线索池。规则存在记忆库里，类型是「雷达规则」。</p>
     <div id="radarServe"></div>
@@ -971,6 +1014,101 @@ function shopScene(t) {
   return [t.shop_key, scene].filter(Boolean).join(" · ") || t.scene || "";
 }
 
+// Noon 商品库。CSV 内容只以文本节点显示。
+let nmPage = 1, nmSeq = 0, nmTimer;
+const nmMoney = n => n == null ? "—" : n.toFixed(2);
+const nmPercent = n => n == null ? "—" : (100*n).toFixed(1) + "%";
+const nmDiff = n => n == null ? "" : (n>0 ? "+" : "") + n;
+const nmVolume = d => d.预估销量 == null ? "—" : d.预估销量 + " / " + d.估算周期天数 + "天";
+function nmRow(item) {
+  const d = item.data, a = item.assessment;
+  const cell = (value, sub, cls="") => el("td", {}, value ?? "—", el("small", {}, el("span", {class:cls}, sub)));
+  return el("tr", {},
+    cell(el("button", {class:"nm-link",onclick:()=>nmDetail(item)}, d.品名), [d.SKU,d.类目,d.来源].filter(Boolean).join(" · ")),
+    cell(nmMoney(d.本币售价),nmDiff(item.price_change)),
+    cell(d.类目排名,nmDiff(item.rank_gain),item.rank_gain>0?"nm-good":""),
+    cell(d.评分, d.评价数==null?"—":d.评价数+" 评 "+nmDiff(item.review_change)),
+    cell(nmVolume(d),d.近期销量标签原文), cell(nmPercent(a.margin?.margin_rate),a.missing_fields?"待补资料":a.passed?"通过门槛":a.reasons?"未通过":"",a.passed?"nm-good":""),
+    cell(a.score,a.missing?.length?"缺评分项":""),cell(d.采样日期,item.stale?"已过期":"","nm-warn"));
+}
+async function loadNoon() {
+  const seq = ++nmSeq, cat = $("nmCategory").value;
+  const params = new URLSearchParams({page:nmPage,region:$("nmRegion").value,category:cat,keyword:$("nmKeyword").value,sort:$("nmSort").value});
+  const r = await api("GET","/api/noon?"+params);
+  if(seq!==nmSeq)return;
+  $("nmBook").textContent = [r.book,...r.errors].filter(Boolean).join(" · ");
+  $("nmCategory").replaceChildren(new Option("全部类目",""),...r.categories.map(c=>new Option(c,c,false,c===cat)));
+  $("nmTemplate").disabled=false;
+  $("nmTemplate").onclick=()=>{
+    const url=URL.createObjectURL(new Blob(["\ufeff"+r.columns.join(",")+"\r\n"],{type:"text/csv;charset=utf-8"}));
+    el("a",{href:url,download:"noon-template.csv"}).click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+  $("nmStats").replaceChildren(...[["商品 SKU",r.skus],["商品与来源组合",r.total],["排名上升",r.rising],["有效期内通过门槛",r.passed]].map(([k,v])=>el("div",{class:"meta"},k,el("b",{},v))));
+  $("nmEmpty").hidden=!!r.total;
+  $("nmEmpty").textContent=cat||params.get("keyword")?"当前条件下没有商品，试试清空筛选。":"该站点还没有数据。下载模板，填写采样日期、来源、站点、SKU、品名、币种和本币售价，由负责人导入。";
+  $("nmTable").hidden=!r.total;
+  $("nmRows").replaceChildren(...r.items.map(nmRow));
+  $("nmPage").textContent="共 "+r.total+" 条 · 第 "+nmPage+" 页";
+  $("nmPrev").disabled=nmPage===1; $("nmNext").disabled=!r.more;
+}
+function nmReset(){nmPage=1;loadNoon();}
+$("nmRegion").onchange=()=>{$("nmCategory").value="";nmReset();};
+$("nmCategory").onchange=$("nmSort").onchange=nmReset;
+$("nmKeyword").oninput=()=>{clearTimeout(nmTimer);nmTimer=setTimeout(nmReset,250);};
+$("nmPrev").onclick=()=>{nmPage--;loadNoon();};
+$("nmNext").onclick=()=>{nmPage++;loadNoon();};
+$("nmImport").onclick=()=>$("nmFile").click();
+$("nmFile").onchange=async e=>{
+  const file=e.target.files[0]; if(!file)return;
+  e.target.value="";
+  const notice=$("nmNotice"); notice.hidden=true;
+  $("nmImport").disabled=true;
+  try {
+    if(file.size>4*1024*1024)throw new Error("单个 CSV 最多 4 MB，请分批导入。");
+    const csv=await file.text();
+    const r=await api("POST","/api/noon/preview",{csv});
+    if(!r.added){notice.hidden=false;notice.textContent="全部 "+r.total+" 行已存在，无需重复导入。";return;}
+    if(!confirm(r.regions.join(" / ")+" 共 "+r.total+" 条，新增 "+r.added+" 条，跳过 "+r.unchanged+" 条重复记录。确认导入？"))return;
+    const saved=await api("POST","/api/noon/import",{csv});
+    notice.hidden=false;notice.textContent=saved.regions.join(" / ")+" 已新增 "+saved.added+" 条，跳过 "+saved.unchanged+" 条重复记录。";
+    if(!saved.regions.includes($("nmRegion").value))$("nmRegion").value=saved.regions[0];
+    $("nmKeyword").value=$("nmCategory").value="";nmReset();
+  }catch(err){notice.hidden=false;notice.textContent=err.message;}
+  finally{$("nmImport").disabled=false;}
+};
+function nmDetail(item){
+  const d=item.data,a=item.assessment, key={region:d.站点,sku:d.SKU,source:d.来源};
+  const dialog=$("nmDetail"), history=el("div",{id:"nmHistory"});
+  $("nmTitle").textContent=d.站点+" · "+d.SKU+" · "+d.来源;
+  const lead=el("button",{class:"btn primary owner-only"},"加入线索池");
+  const status=el("span",{class:"meta",role:"status"});
+  lead.onclick=async()=>{
+    lead.disabled=true;
+    try {
+      const x=await api("POST","/api/noon/lead",{...key,date:d.采样日期});
+      status.textContent=(x.existing?"已有线索 ":"已创建 ")+x.lead+" · 快照 "+x.snapshot;
+      lead.textContent="查看线索池"; lead.onclick=()=>{dialog.close();$("leadStatus").value="";navigate("radar");};
+    } catch(err){status.textContent=err.message;}
+    finally{lead.disabled=false;}
+  };
+  const explain=a.missing_fields?"待补 "+a.missing_fields.join("、"):a.margin?
+    ["预期毛利 "+nmMoney(a.margin.profit)+" USD（"+nmPercent(a.margin.margin_rate)+"）",a.passed?"通过剧本门槛":a.reasons.join("，"),
+     a.score==null?"缺需求或竞争分，暂不打分":"选品分 "+a.score].join(" · "):"暂无可用剧本";
+  const fields=Object.entries(d).filter(([,v])=>v!=null && v!=="");
+  $("nmBody").replaceChildren(el("h2",{},d.品名),el("div",{class:item.stale?"nm-warn":""},(item.stale?"采样已过期 · ":"")+explain),
+    el("div",{class:"row"},lead,status),el("h3",{},"历史采样 · "+d.币种),history,el("h3",{},"本次采样与成本"),
+    el("dl",{class:"detail-grid"},...fields.map(([k,v])=>el("div",{},el("dt",{},k),el("dd",{},String(v))))));
+  dialog.showModal();dialog.scrollTop=0;
+  async function showHistory(page){
+    const r=await api("GET","/api/noon?"+new URLSearchParams({...key,page}));
+    history.replaceChildren(el("table",{},el("thead",{},el("tr",{},...["采样日期","售价","排名","评价数","评分","预估销量"].map(k=>el("th",{},k)))),
+      el("tbody",{},...r.history.map(h=>el("tr",{},...[h.采样日期,nmMoney(h.本币售价),h.类目排名,h.评价数,h.评分,nmVolume(h)].map(v=>el("td",{},v??"—")))))));
+    if(page>1)history.append(el("button",{class:"btn",onclick:()=>showHistory(page-1)},"较新记录"));
+    if(r.more)history.append(el("button",{class:"btn",onclick:()=>showHistory(page+1)},"更早记录"));
+  }
+  showHistory(1).catch(err=>history.textContent=err.message);
+}
 // ---- 选品雷达 ----
 const DOW = ["日", "一", "二", "三", "四", "五", "六"];
 $("rnDow").replaceChildren(...DOW.map((d, i) => el("label", { class: "tag", style: "cursor:pointer" },
@@ -1309,7 +1447,7 @@ matchMedia('(max-width:760px)').addEventListener('change',syncNavigation);syncNa
 
 // ---- 页面导航 ----
 const loaders={tasks:loadTasks,memories:loadMemories,drafts:loadDrafts,recalls:loadRecalls,audit:loadAudit,
-  config:loadConfig,intakeView:loadIntake,runtimes:loadRuntimes,costs:loadCosts,shadow:loadShadow,listings:loadListings,radar:loadRadar,csDrafts:loadCsDrafts,csProfiles:loadCsProfiles};
+  config:loadConfig,intakeView:loadIntake,runtimes:loadRuntimes,costs:loadCosts,shadow:loadShadow,listings:loadListings,noon:loadNoon,radar:loadRadar,csDrafts:loadCsDrafts,csProfiles:loadCsProfiles};
 async function navigate(tab,filter='all'){
   if(!loaders[tab])return;currentTab=tab;taskFilter=filter;
   const buttons=[...$('tabs').querySelectorAll('button')];

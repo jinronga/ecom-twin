@@ -331,6 +331,7 @@ class ConsoleApp:
                    "（这是对话，回复会直接显示在对话框里：先回答，再说做了什么，口语、简短。"
                    "要查情况先用 workspace_overview、lead_list、radar_list；要建雷达规则用 radar_rule_propose，"
                    "它只生成草稿，负责人在对话框里点「采纳」才生效。改线索、转选品、立即运行雷达要负责人明确说了才做。"
+                   "问 Noon 商品先用 noon_market 查本地数据，区分预计销量和成交量，说明采样日期、来源和缺失项。"
                    "问「做什么品」「有什么值得做」而手上没有候选时，按 product-discovery 先找方向（selection_discover），"
                    "不要因为缺货源价、没配妙手就停下来反问；最多问一个真正卡住的问题，其余按剧本默认值先做，"
                    "在回复里说明用了哪些默认值。网页打不开就跳过、写一句，不要反复重试。）")
@@ -616,6 +617,17 @@ class ConsoleApp:
                 return self.chat_send(body)
             if len(parts) == 2 and parts[0] == "chat" and method == "GET":
                 return self.chat_get(parts[1])
+            if parts[:1] == ["noon"]:
+                from . import noon
+                if not isinstance(body, dict):
+                    raise ValueError("数据中心需要 JSON 对象")
+                if parts == ["noon"] and method == "GET":
+                    floor = settings_from_raw(load_raw(self.settings_path)).limits.min_margin_rate
+                    return 200, noon.query(self.store, self.memory, floor, query)
+                if parts in (["noon", "preview"], ["noon", "import"]) and method == "POST":
+                    return 200, noon.import_csv(self.store, body.get("csv"), preview=parts[-1] == "preview")
+                if parts == ["noon", "lead"] and method == "POST":
+                    return 200, noon.submit_lead(self.store, body)
             if parts == ["radar"] and method == "GET":
                 return 200, self.radar_view()
             if parts == ["radar"] and method == "POST":
@@ -744,6 +756,9 @@ def make_handler(app: ConsoleApp, token: str, review_token: str = "") -> type[Ba
                 return
             body: dict[str, Any] = {}
             length = int(self.headers.get("Content-Length") or 0)
+            if url.path.startswith("/api/noon/") and not 0 <= length <= 8 * 1024 * 1024:
+                self._send(413, {"error": "请求过大，请分批导入"})
+                return
             if length:
                 try:
                     body = json.loads(self.rfile.read(length))

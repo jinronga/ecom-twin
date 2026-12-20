@@ -365,6 +365,10 @@ def snapshot_problems(snapshot: dict | None, rules: Rules, region: str, now: dat
     if snapshot["region"] != region.upper():
         problems.append(f"快照 {snapshot['id']} 是 {snapshot['region']} 的，不是 {region.upper()} 的")
     now = now or datetime.now(timezone.utc)
+    # 商品入池时间可能远晚于报表采样时间，不能用新建快照为过期行情续期。
+    observed = (snapshot["data"].get("noon_market") or {}).get("observed_on")
+    if observed and (now.astimezone().date() - date.fromisoformat(observed)).days > rules.research_max_age_days:
+        problems.append(f"Noon 数据采样于 {observed}，已过期，请更新报表")
     age = now - snapshot["created_at"]
     if age > timedelta(days=rules.research_max_age_days):
         problems.append(f"快照 {snapshot['id']} 已经 {age.days} 天了，超过剧本要求的 {rules.research_max_age_days} 天，重新调研")

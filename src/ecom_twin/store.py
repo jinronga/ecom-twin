@@ -222,6 +222,16 @@ CREATE TABLE IF NOT EXISTS metrics_daily (
     day TEXT NOT NULL, shop_key TEXT NOT NULL, sku TEXT NOT NULL, metrics TEXT,
     PRIMARY KEY (day, shop_key, sku)
 );
+CREATE TABLE IF NOT EXISTS noon_observations (
+    region TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    source TEXT NOT NULL,
+    observed_on TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    imported_at TEXT NOT NULL,
+    PRIMARY KEY (region, sku, source, observed_on)
+);
+
 CREATE TABLE IF NOT EXISTS research_snapshots (
     id TEXT PRIMARY KEY,
     region TEXT NOT NULL,
