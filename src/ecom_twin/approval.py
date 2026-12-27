@@ -16,9 +16,11 @@ from typing import Any, Callable
 from .config import Settings
 from .feishu import FeishuClient
 from .models import Proposal, ProposalStatus, RejectReason
-from .store import Store, utcnow
+from .store import StaleProposal, Store, utcnow
 
 REASONS = list(RejectReason)
+CONSOLE_OWNER = "控制台负责人"
+SELF_CLICK = "开着「操作电脑」时，分身自己也能点到这里，所以只能在飞书里批"
 
 _APPROVE = re.compile(r"^\s*(批准|同意|approve)\s*(.*)$", re.I)
 _REJECT = re.compile(r"^\s*(拒绝|reject)\s*(P-\d+)?\s*(\S+)?\s*(.*)$", re.I)
@@ -96,6 +98,42 @@ def _fmt(value: Any) -> str:
     return "无" if value is None else str(value)
 
 
+ACTION_NAMES = {"miaoshou.tiktok.publish": "上架到 TikTok 店铺", "browser.flow": "在内部平台提交"}
+PARAM_NAMES = {"commission_rate": "佣金率", "target_margin_rate": "目标毛利率", "exchange_rate": "汇率", "rounding": "尾数",
+               "currency": "币种", "fixed_fee": "固定费用", "shipping": "运费"}
+
+
+def agent_can_click(settings: Settings, store: Store) -> bool:
+    """分身现在能不能自己点到本机页面上的批准：配置里开着，或者任务服务还在用开着的那份旧配置，都算能。"""
+    cu = settings.computer_use
+    return bool(cu.enabled or cu.applescript) or store.kv_get("serve:agent_can_click") == "1"
+
+
+def _readable(value: Any) -> str:
+    """页面上给运营看的写法：参数用中文名，列表分行，不出现 JSON。"""
+    if isinstance(value, dict) and value:
+        return "，".join(f"{PARAM_NAMES.get(k, k)} {v if k == 'exchange_rate' else _fmt(v)}" for k, v in value.items())
+    if isinstance(value, list) and value and not any(isinstance(v, (dict, list)) for v in value):
+        return "\n".join(str(v) for v in value)
+    return _fmt(value)
+
+
+def view(p: Proposal, store: Store, settings: Settings) -> dict[str, Any]:
+    """控制台和小人里的审批卡：和飞书卡片同一份代码算出来的数字，换成页面好排版的结构。"""
+    pairs = lambda d, skip=(): [[k, _readable(v)] for k, v in d.items() if k not in skip and not k.startswith("_")]  # noqa: E731
+    skus = [{"sku": str(d.get("sku", "")), "error": str(d["error"])} if "error" in d else
+            {"sku": str(d["sku"]), "listing": "读不到" if d.get("listing_price") is None else f"{d['listing_price']:.2f}", "price": f"{d['price']:.2f} {d['currency']}", "cost": f"{d['cost']:.2f}",
+             "profit": f"{d['profit']:.2f}", "margin": f"{d['margin_rate']:.2%}"} for d in p.evidence.get("定价明细") or []]
+    last = store.last_console_decision(p.id)
+    locked = SELF_CLICK if agent_can_click(settings, store) else ""
+    return {"id": p.id, "version": p.version, "task_id": p.task_id, "shop": p.shop_key, "action": ACTION_NAMES.get(p.action, p.action), "risk": p.risk, "status": p.status.value,
+            "rationale": p.rationale, "evidence": pairs(p.evidence, ("定价明细",)), "skus": skus,
+            "consequences": pairs(p.consequences), "expires_at": p.expires_at.isoformat() if p.expires_at else None,
+            "approvals": len(p.approvals), "need": 2 if p.risk in settings.double_approval_risks else 1,
+            "locked": locked, "deciding": bool(last and not last["done_at"]), "receipt": (last or {}).get("receipt") or "",
+            "reasons": [r.value for r in REASONS]}
+
+
 def render_card(p: Proposal) -> dict[str, Any]:
     """审批卡片。所有数字取自 evidence / consequences（代码计算），不使用模型生成的文字里的数字。"""
     lines = [
@@ -112,7 +150,8 @@ def render_card(p: Proposal) -> dict[str, Any]:
                 evidence.append(f"  - {d['sku']}：定价失败（{d['error']}）")
             else:
                 evidence.append(
-                    f"  - {d['sku']}：售价 {d['price']:.2f} {d['currency']}，成本 {d['cost']:.2f}，"
+                    f"  - {d['sku']}：试算售价 {d['price']:.2f} {d['currency']}，采集箱现价 "
+                    f"{'读不到' if d.get('listing_price') is None else format(d['listing_price'], '.2f')}，成本 {d['cost']:.2f}，"
                     f"毛利 {d['profit']:.2f}（{d['margin_rate']:.2%}）"
                 )
     consequences = [f"- {k}：{_fmt(v)}" for k, v in p.consequences.items()]
@@ -201,13 +240,17 @@ class ApprovalService:
 
     def _send_card(self, p: Proposal) -> Proposal:
         primary, _ = self._approvers(p)
-        p.card_message_id = self.feishu.send_card(primary, render_card(p))
-        self.store.log_message({"message_id": p.card_message_id, "chat_type": "p2p",
-                                "content": f"【待审批】{p.id}"}, "outbound", p.task_id)
-        self.store.save_proposal(p)
+        p = self.store.amend_proposal(p.id, card_message_id=self._card_to(primary, p))
         self.store.audit("proposal", p.id, "card_sent", "system", {"to": primary, "message_id": p.card_message_id})
         self.on_change(p)
         return p
+
+    def _card_to(self, open_id: str, p: Proposal) -> str:
+        """给某个审批人发这一版的卡片，并记下这条消息对应第几版。"""
+        message_id = self.feishu.send_card(open_id, render_card(p))
+        self.store.add_card(message_id, p)
+        self.store.log_message({"message_id": message_id, "chat_type": "p2p", "content": f"【待审批】{p.id}"}, "outbound", p.task_id)
+        return message_id
 
     def flush_cards(self, now: datetime | None = None) -> int:
         """把排队超过合并窗口的提案，按（主审批人, 操作类型）合并成卡片发出。返回发出的卡片数。"""
@@ -224,8 +267,8 @@ class ApprovalService:
                 continue
             card_id = self.feishu.send_card(primary, render_batch_card(items))
             for p in items:
-                p.card_message_id = card_id
-                self.store.save_proposal(p)
+                self.store.add_card(card_id, p)
+                p = self.store.amend_proposal(p.id, card_message_id=card_id)
                 self.store.audit("proposal", p.id, "card_sent", "system", {"to": primary, "batch": len(items)})
                 self.on_change(p)
         return len(groups)
@@ -276,14 +319,52 @@ class ApprovalService:
             return reply("拒绝和修改一次只能针对一个提案，请写明提案号。")
         sender = message.get("sender_id", "")
         approved: list[Proposal] = []
-        receipt = reply("\n".join(self._decide_one(p, decision, sender, text, now, approved) for p in found))
+        receipt = reply("\n".join(self._decide_one(p, decision, sender, text, now, approved, self._seen(p, message)) for p in found))
         for p in approved:  # 先回执，再执行（执行结果另发一条）
             self.on_approved(p, now)
         return receipt
 
+    def _seen(self, p: Proposal, message: dict[str, Any]) -> int | None:
+        """审批人回复时看到的是第几版：没改过的都是第一版；改过的要看他回的是哪张卡，看不出来就当没看过。"""
+        if p.version == 1:
+            return 1
+        parent = self.feishu.get_parent_id(message["message_id"])
+        return self.store.card_version(parent, p.id) if parent else None
+
+    def run_console_decisions(self, now: datetime | None = None) -> int:
+        """处理控制台里点的批准 / 拒绝。身份是控制台的负责人，照样过审批人校验、过期、高风险双人这几关。"""
+        items = self.store.pending_console_decisions()
+        for item in items:
+            now_ = now or utcnow()
+            approved: list[Proposal] = []
+            p = self.store.get_proposal(item["proposal_id"])
+            if p is None:
+                receipt = "没找到对应的提案。"
+            elif agent_can_click(self.settings, self.store):  # 配置文件已经关了，这边还开着：以这边生效的为准
+                receipt = SELF_CLICK + "。刚关掉的话，重启任务服务后再批"
+            else:
+                reason = next((r for r in REASONS if r.value == item["reason"]), None)
+                decision = Decision(item["kind"], [p.id], reason=reason, note=item["note"] or "")
+                receipt = self._decide_one(p, decision, self.settings.feishu.owner_open_id or CONSOLE_OWNER,
+                                           f"控制台：{item['kind']}", now_, approved, item["version"])
+            self.store.finish_console_decision(item["id"], receipt)  # 先记完再执行：执行中途停了也不会重复批
+            for done in approved:
+                self.on_approved(done, now_)
+        return len(items)
+
     def _decide_one(self, p: Proposal, decision: Decision, sender: str, text: str, now: datetime,
-                    approved: list[Proposal]) -> str:
-        if sender not in [a for a in self._approvers(p) if a]:
+                    approved: list[Proposal], seen: int | None = 1) -> str:
+        try:
+            return self._decide(p, decision, sender, text, now, approved, seen)
+        except StaleProposal:  # 同一时刻另一边也在处理：以先写进去的为准
+            latest = self.store.get_proposal(p.id)
+            return f"{p.id} 刚刚被处理过，现在是「{latest.status.value}」，这次没有生效。"
+
+    def _decide(self, p: Proposal, decision: Decision, sender: str, text: str, now: datetime,
+                approved: list[Proposal], seen: int | None) -> str:
+        allowed = [a for a in self._approvers(p) if a]
+        # 没接飞书、也没配审批人时（本地模式），控制台的负责人就是审批人；配了就只认配的
+        if sender not in allowed and not (sender == CONSOLE_OWNER and not allowed):
             self.store.audit("proposal", p.id, "unauthorized_decision", sender, {"text": text})
             return f"你不是 {p.shop_key} 的审批人，无法审批 {p.id}。"
         if p.status != ProposalStatus.PENDING:
@@ -305,6 +386,10 @@ class ApprovalService:
             self.on_rejected(p)
             return f"已拒绝 {p.id}（{decision.reason.value}）。原因会用于改进分身。"
 
+        if seen != p.version:  # 批准和修改都要基于最新的一版
+            self._card_to(sender, p) if sender != CONSOLE_OWNER else None
+            return f"{p.id} 的内容改过了，你看到的是旧的，这次没有生效。最新的已经发给你，看过再批。"
+
         prefix = ""
         if decision.kind == "modify":
             modified = self._modify(p, decision.edits, sender)
@@ -323,7 +408,8 @@ class ApprovalService:
             others = [a for a in self._approvers(p) if a and a not in p.approvals]
             for other in others:
                 self.feishu.send_text(other, f"[需要第二人批准] {p.id}（{p.shop_key}，风险{p.risk}）已由 {sender} 批准，"
-                                             f"还需要你确认。回复「批准 {p.id}」即可。")
+                                             "还需要你确认。看过下面这张卡，在卡下回复「批准」。")
+                self._card_to(other, p)
             return prefix + f"已记录你对 {p.id} 的批准。风险{p.risk}，还需要另一位审批人批准才会执行。"
         p.approver, p.decided_at, p.status = sender, now, ProposalStatus.APPROVED
         self.store.save_proposal(p)
@@ -342,6 +428,7 @@ class ApprovalService:
         if handler is None or not hasattr(handler, "apply_edits"):
             return f"{p.id}（{p.action}）不支持直接修改，请拒绝并说明原因，让分身重新提交。"
         before = json.loads(json.dumps(p.target))
+        p.version += 1
         try:
             handler.apply_edits(p, edits)
             handler.prepare(p)
@@ -356,7 +443,10 @@ class ApprovalService:
 
     def _expire(self, p: Proposal) -> None:
         p.status = ProposalStatus.EXPIRED
-        self.store.save_proposal(p)
+        try:
+            self.store.save_proposal(p)
+        except StaleProposal:  # 刚好有人批了
+            return
         self.store.audit("proposal", p.id, "expired", "system")
         self.on_change(p)
 
@@ -380,6 +470,5 @@ class ApprovalService:
                     msg_id = self.feishu.send_text(delegate, delegate_text)
                     self.store.log_message({"message_id": msg_id, "chat_type": "p2p", "content": delegate_text},
                                            "outbound", p.task_id)
-                p.reminded = True
-                self.store.save_proposal(p)
+                self.store.amend_proposal(p.id, reminded=True)
                 self.store.audit("proposal", p.id, "reminded", "system")

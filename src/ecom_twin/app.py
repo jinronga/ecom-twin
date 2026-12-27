@@ -7,14 +7,14 @@ from datetime import datetime
 from typing import Any
 
 from .actions import ActionHandler, BrowserFlow, TiktokPublishViaMiaoshou
-from .approval import ApprovalService
+from .approval import CONSOLE_OWNER, ApprovalService
 from .board import BoardSync
 from .config import Settings
 from .evidence import EVIDENCE_ROOT
 from .executor import Executor
 from .feishu import FeishuClient
 from .followups import FollowupService
-from .models import Proposal, ProposalStatus, TaskStatus
+from .models import Proposal, ProposalStatus, TaskSource, TaskStatus
 from .proposals import ProposalService
 from .store import Store
 from .tasks import TaskService
@@ -103,6 +103,11 @@ def build_app(settings: Settings, store: Store, feishu: FeishuClient, miaoshou: 
             text += f"（{outcome.reason}）"
         if outcome.details:
             text += "\n" + "\n".join(f"- {d}" for d in outcome.details)
+        task = store.get_task(p.task_id)
+        if task and (task.source == TaskSource.CHAT or store.list_chat_messages(p.task_id)):
+            store.add_chat_message(p.task_id, "assistant", text)
+        if owner == CONSOLE_OWNER or not owner:  # 没接飞书：结果在控制台和小人里看
+            return
         msg_id = feishu.send_text(owner, text)
         store.log_message({"message_id": msg_id, "chat_type": "p2p", "content": text},
                           "outbound", p.task_id)

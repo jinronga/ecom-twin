@@ -134,6 +134,8 @@ class Proposal:
     executed_at: datetime | None = None
     result: dict[str, Any] = field(default_factory=dict)
     created_at: datetime | None = None
+    version: int = 1            # 内容版本：审批人改过价格等就加一，批准只对看到的那一版有效
+    rev: int = 0                # 每次写库加一，拿着旧数据的人写不进去
 
     @property
     def platform(self) -> str:

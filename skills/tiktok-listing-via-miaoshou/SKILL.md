@@ -46,7 +46,7 @@ description: TikTok 上品闭环（经妙手）。负责人发来 1688 / AliExpr
 `submit_proposal`：
 - `action`：`miaoshou.tiktok.publish`
 - `shop_key`：目标店铺
-- `target`：`detail_ids`（TikTok 采集箱 ID）、`pricing_params`、`skus`（每个 SKU 的 detail_id、sku、source_price、shipping、other_cost）
+- `target`：`detail_ids`（TikTok 采集箱 ID）、`pricing_params`、`skus`（每个 SKU 的 detail_id、sku、source_price、shipping、other_cost；`sku` 照抄采集箱里的名字，如 `Blue;M`，采集箱里的 SKU 要一个不漏，因为发布时会一起上架；不要的规格目前不能用工具删，写进汇报请负责人在妙手里删）
 - `rationale`：一两句话说明为什么上这几款；出现的数字必须来自工具结果
 
 提案被拒绝时你会被唤醒，按拒绝原因调整后重新提交，或说明为什么结束。

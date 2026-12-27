@@ -14,6 +14,8 @@
   ecom-twin shadow report|import FILE  影子模式：吻合率报告；导入人工实际操作（CSV）
   ecom-twin report import FILE | run [--date YYYY-MM-DD]  运营日报：导入 ERP 导出表格；生成并发送
   ecom-twin console                    打开后台控制台网页（记忆库维护、草稿审核、召回记录、变更记录）
+  ecom-twin pet [--figure 图片|default] 桌面小人：点它问分身，任务有动静时冒泡提醒（macOS）
+  ecom-twin app                        小人、常驻服务和设置一起起来（安装包双击后跑的就是它）
   ecom-twin runtimes                   验证本机 agent CLI（Claude Code、Codex、Cursor、OpenCode）路径和版本
   ecom-twin demo                       离线演示完整链路（假飞书 + 假妙手，不发任何真实请求）
   ecom-twin start | stop | restart     常驻服务交给 launchd：登录后自启、异常退出自动拉起
@@ -282,7 +284,14 @@ def cmd_runtimes(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     import os
+    from .locks import hold
     from .tooling import ensure_task_tools
+    db_path = Path(load_settings(args.config).db_path)
+    # 同一份数据只能有一个任务服务：第二个一启动就会把第一个正在跑的任务当成「上次中断的」再领一遍
+    only = hold(db_path.with_name(db_path.name + ".serve.lock"))
+    if only is None:
+        print("已经有一个任务服务在用这份数据，这个不启动了", file=sys.stderr)
+        return 1
     if getattr(args, "local", False):
         os.environ["ECOM_TWIN_FEISHU"] = "console"  # 不连飞书：消息只打印，MCP 子进程也继承
     try:
@@ -309,9 +318,36 @@ def cmd_serve(args: argparse.Namespace) -> int:
                                                            resume=True)
     scheduler = Scheduler(app.store, build_jobs(app, dispatcher.memory, app.miaoshou, dispatcher.intake))
     stop = threading.Event()
+    from .catchup import CatchUp, claim, remember_chat
+    handling = threading.Lock()  # 长连接和补收在两个线程里，一条一条处理
+
+    def handle(msg: dict) -> bool:
+        """处理一条飞书消息，返回是不是第一次见到。一条出错不能让服务退出、停止收消息。"""
+        with handling:
+            if not claim(app.store, msg):
+                return False
+            remember_chat(app.store, msg)
+            app.store.log_message(msg, "inbound")
+            try:
+                receipt = app.approvals.handle_message(msg) or dispatcher.handle_message(msg)
+            except Exception as error:  # noqa: BLE001
+                app.store.audit("message", msg.get("message_id", ""), "handle_failed", "system",
+                                {"error": f"{type(error).__name__}: {error}"[:500]})
+                print(f"[消息] 处理失败：{type(error).__name__}（详情见审计记录）", file=sys.stderr)
+                return True
+            if receipt:
+                # Sender IDs and message bodies are private; keep the service log useful
+                # without copying either into a terminal, supervisor, or log collector.
+                print(f"[消息] 已处理一条飞书消息 -> {receipt}")
+            return True
+
+    catchup = CatchUp(app, handle)
+    offline_since = catchup.last_alive()  # 心跳马上会被新的覆盖，先读出来
 
     def housekeeping() -> None:
         while not stop.is_set():
+            if not getattr(args, "local", False) and (count := catchup.after_gap()):
+                print(f"[消息] 电脑刚醒来，补收了 {count} 条消息")
             scheduler.tick()
             dispatcher.start_queue_worker()
             # 队列控制（暂停/继续/面板手动触发）需要快速响应；定时作业仍由自身到期时间节流。
@@ -329,22 +365,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
             pool.shutdown(wait=False)
         return 0
     print("分身已启动：监听飞书消息（审批指令、私聊建单、thread 回复），运行定时作业。Ctrl+C 退出。")
+
+    def catch_up() -> None:
+        if count := catchup.run(offline_since):
+            print(f"[消息] 补收了 {count} 条离线期间的消息")
+
+    threading.Thread(target=catch_up, daemon=True).start()
     try:
         for msg in task_messages():
-            if not app.store.mark_event_seen(msg.get("event_id") or msg.get("message_id", "")):
-                continue
-            app.store.log_message(msg, "inbound")
-            try:
-                receipt = app.approvals.handle_message(msg) or dispatcher.handle_message(msg)
-            except Exception as error:  # noqa: BLE001 —— 一条消息出错不能让服务退出、停止收消息
-                app.store.audit("message", msg.get("message_id", ""), "handle_failed", "system",
-                                {"error": f"{type(error).__name__}: {error}"[:500]})
-                print(f"[消息] 处理失败：{type(error).__name__}（详情见审计记录）", file=sys.stderr)
-                continue
-            if receipt:
-                # Sender IDs and message bodies are private; keep the service log useful
-                # without copying either into a terminal, supervisor, or log collector.
-                print(f"[消息] 已处理一条飞书消息 -> {receipt}")
+            handle(msg)
     except KeyboardInterrupt:
         pass
     finally:
@@ -476,6 +505,32 @@ def cmd_console(args: argparse.Namespace) -> int:
         pass
     finally:
         server.server_close()
+    return 0
+
+
+def cmd_app(args: argparse.Namespace) -> int:
+    from .desktop_app import run_app
+    from .pet import PetError
+    try:
+        run_app()
+    except PetError as e:
+        print(e, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_pet(args: argparse.Namespace) -> int:
+    from .pet import PetError, run_pet, set_figure
+    try:
+        if args.figure:
+            print(set_figure(args.figure))
+            return 0
+        settings = load_settings(args.config)
+        store = Store(settings.db_path)
+        run_pet(store, MemoryStore(store, settings.memory_dir), Path(args.config) if args.config else None)
+    except PetError as e:
+        print(e, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -658,7 +713,8 @@ class _FakeMiaoshou:
         self.published: list = []
 
     def tiktok_shop_item_info(self, detail_id, shop_id):
-        return {"shopCollectItemInfo": {"title": self.titles[str(detail_id)]}}
+        price = {"901": {"901-Blue": {"price": 12.99}}, "902": {"902-Grey": {"price": 16.99}}}[str(detail_id)]
+        return {"shopCollectItemInfo": {"title": self.titles[str(detail_id)], "skuMap": price}}
 
     def tiktok_publish(self, detail_ids, shop_ids):
         self.published.append((detail_ids, shop_ids))
@@ -773,6 +829,10 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--host", default="127.0.0.1")
     c.add_argument("--port", type=int, default=8766)
     c.set_defaults(func=cmd_console)
+    sub.add_parser("app", help="装好的「电商分身.app」双击后跑的：小人 + 常驻服务 + 设置入口").set_defaults(func=cmd_app)
+    pt = sub.add_parser("pet", help="桌面小人：点它问分身，任务有动静时冒泡提醒（macOS）")
+    pt.add_argument("--figure", help="换形象：图片路径（PNG / JPG / GIF / WebP）；default 换回自带的")
+    pt.set_defaults(func=cmd_pet)
     m = sub.add_parser("memory")
     m.add_argument("action", choices=["drafts", "approve", "reject", "recalls", "digest", "check",
                                       "export", "import", "history", "rollback", "suggest"])

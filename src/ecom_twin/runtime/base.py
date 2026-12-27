@@ -14,7 +14,7 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ..config import agent_hidden_env
 
@@ -42,6 +42,8 @@ class RunSpec:
     shell_commands: list[str] = field(default_factory=list)
     # 给 shell 时，每条命令执行前先跑的检查命令（shell_guard）；目前只有 Claude Code 支持（PreToolUse hook）
     shell_guard: list[str] = field(default_factory=list)
+    # 负责人叫停了没有：运行期间每秒问一次，是就结束整个进程组
+    should_stop: Callable[[], bool] | None = None
 
     def tools_by_server(self) -> dict[str, list[str]]:
         """把 allowed_tools（mcp__server__tool）按 MCP server 分组，给没有 --allowedTools 参数的底座写配置用。"""
@@ -100,6 +102,13 @@ class AgentRuntime(ABC):
         """子进程环境变量的最后调整（例如指向隔离的配置目录）。默认不改。"""
         return env
 
+    @staticmethod
+    def _watch_stop(proc: subprocess.Popen, should_stop: Callable[[], bool], finished: threading.Event) -> None:
+        while not finished.wait(1):
+            if should_stop():
+                kill_tree(proc)
+                return
+
     def run(self, spec: RunSpec, resume_id: str | None = None) -> Iterator[RunEvent]:
         self.prepare_workdir(spec)
         cmd = self.build_command(spec, resume_id)
@@ -124,6 +133,9 @@ class AgentRuntime(ABC):
         done = False
         watchdog = threading.Timer(spec.timeout_sec, kill_tree, args=(proc,))  # 超时强制结束整组，避免任务卡死
         watchdog.start()
+        finished = threading.Event()
+        if spec.should_stop:
+            threading.Thread(target=self._watch_stop, args=(proc, spec.should_stop, finished), daemon=True).start()
         transcript = None
         if spec.transcript_path:
             spec.transcript_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,6 +165,7 @@ class AgentRuntime(ABC):
             elif not done:  # 有的底座不输出结束事件，以进程正常退出为准
                 yield RunEvent("done", {"ok": True})
         finally:
+            finished.set()
             watchdog.cancel()
             if transcript:
                 transcript.close()

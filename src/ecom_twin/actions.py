@@ -30,6 +30,13 @@ class ActionHandler(Protocol):
     def rollback(self, proposal: Proposal, snapshot: dict[str, Any]) -> dict[str, Any] | None: ...
 
 
+def _number(value: Any) -> float | None:
+    try:
+        return round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
+
+
 class TiktokPublishViaMiaoshou:
     """经妙手把采集箱商品发布到 TikTok 店铺。
 
@@ -48,20 +55,50 @@ class TiktokPublishViaMiaoshou:
         self.staging = staging          # StagingService：发布卡片里列出暂存区改动
         self.compliance = compliance    # ComplianceChecker：发布前再查一次最终标题
 
-    def _titles(self, proposal: Proposal) -> dict[str, str]:
-        return self._read(proposal)["titles"]
-
     def _read(self, proposal: Proposal) -> dict[str, Any]:
         """读取每个商品在目标店铺的标题，以及是否已认领到该店铺。"""
         shop_id = int(proposal.shop_id)
-        titles, unclaimed = {}, []
+        titles, unclaimed, prices, currencies = {}, [], {}, {}
         for detail_id in proposal.target["detail_ids"]:
             data = self.client.tiktok_shop_item_info(int(detail_id), shop_id) or {}
-            titles[str(detail_id)] = (data.get("shopCollectItemInfo") or {}).get("title", "")
+            info = data.get("shopCollectItemInfo") or {}
+            titles[str(detail_id)] = info.get("title", "")
+            prices[str(detail_id)] = {str(k): _number((v or {}).get("price")) for k, v in (info.get("skuMap") or {}).items()}
+            if info.get("currency"):
+                currencies[str(detail_id)] = str(info["currency"]).upper()
             claimed = data.get("claimToShopIds")
             if claimed is not None and shop_id not in [int(c) for c in claimed]:
                 unclaimed.append(str(detail_id))
-        return {"titles": titles, "unclaimed": unclaimed}
+        return {"titles": titles, "unclaimed": unclaimed, "prices": prices, "currencies": currencies}
+
+    @staticmethod
+    def _sku_key(row: dict[str, Any], box: dict[str, float | None]) -> str | None:
+        """提案里的 SKU 对应采集箱里的哪一个：名字一样，或者带着「商品ID-」前缀。对不上返回 None，不猜。"""
+        name, detail_id = str(row.get("sku", "")), str(row.get("detail_id", ""))
+        return next((k for k in (name, name.removeprefix(f"{detail_id}-")) if k in box), None)
+
+    def _compare_prices(self, proposal: Proposal, priced: list[dict], current: dict[str, Any]) -> list[str]:
+        """妙手发布用的是采集箱里的价格，不是试算价。逐个对一遍，把采集箱价写进明细；对不上的列出来，不让发布。"""
+        problems, matched = [], set()
+        currency = str(proposal.target.get("pricing_params", {}).get("currency", "USD")).upper()
+        for row, item in zip(proposal.target.get("skus", []), priced):
+            detail_id = str(row.get("detail_id", ""))
+            box = current["prices"].get(detail_id, {})
+            key = self._sku_key(row, box)
+            item["listing_price"] = box.get(key) if key else None
+            if "error" in item:
+                continue
+            if key is None or item["listing_price"] is None:
+                problems.append(f"SKU {item['sku']} 在采集箱里读不到售价，sku 要和采集箱里的名字一致")
+                continue
+            matched.add((detail_id, key))
+            if abs(item["listing_price"] - item["price"]) >= 0.005 and proposal.version == 1:
+                problems.append(f"SKU {item['sku']} 采集箱现价 {item['listing_price']:.2f}，和试算价 {item['price']:.2f} 不一致，"
+                                "先用 staging_edit_listing 改好采集箱的售价")
+        for detail_id, box in current["prices"].items():
+            problems += [f"商品 {detail_id} 的 SKU「{k}」会一起上架，但提案里没有给它定价：补上它的定价，不要的话请负责人先在妙手里删掉" for k in box if (detail_id, k) not in matched]
+        problems += [f"商品 {d} 在采集箱里的币种是 {c}，提案按 {currency} 算的" for d, c in current["currencies"].items() if c != currency]
+        return problems
 
     def prepare(self, proposal: Proposal) -> None:
         params = proposal.target.get("pricing_params", {})
@@ -72,13 +109,17 @@ class TiktokPublishViaMiaoshou:
         currency = params.get("currency", "USD")
 
         current = self._read(proposal)
-        proposal.current = {"titles": current["titles"]}
+        proposal.current = {"titles": current["titles"], "prices": current["prices"], "currencies": current["currencies"]}
+        price_problems = self._compare_prices(proposal, priced, current)
         proposal.evidence = {
             "商品数": len(proposal.target["detail_ids"]),
             "SKU 数": len(ok),
             "定价参数": params,
             "定价明细": priced,
+            "_价格问题": price_problems,
         }
+        if proposal.version > 1:
+            proposal.evidence["改价"] = "批准后先把采集箱的售价改成上面的试算价，读回确认一致再发布"
         if current["unclaimed"]:
             proposal.evidence["未认领到该店铺的商品"] = current["unclaimed"]
         if self.staging is not None:
@@ -127,7 +168,7 @@ class TiktokPublishViaMiaoshou:
         proposal.target = {**proposal.target, "pricing_params": params}
 
     def check_limits(self, proposal: Proposal, limits: Limits) -> list[str]:
-        violations = list(proposal.evidence.get("_合规禁止项", []))
+        violations = list(proposal.evidence.get("_合规禁止项", [])) + list(proposal.evidence.get("_价格问题", []))
         for d in proposal.evidence.get("未认领到该店铺的商品", []):
             violations.append(f"商品 {d} 还没认领到店铺 {proposal.shop_key}，先用 staging_claim_to_shop")
         n = len(proposal.target["detail_ids"])
@@ -143,17 +184,47 @@ class TiktokPublishViaMiaoshou:
         return violations
 
     def snapshot(self, proposal: Proposal) -> dict[str, Any]:
-        return {"titles": self._titles(proposal)}
+        current = self._read(proposal)
+        return {k: current[k] for k in ("titles", "prices", "currencies")}
 
     def drifted(self, proposal: Proposal, snapshot: dict[str, Any]) -> list[str]:
-        before = proposal.current.get("titles", {})
-        return [
-            f"商品 {detail_id} 标题已变化"
-            for detail_id, title in snapshot.get("titles", {}).items()
-            if before.get(detail_id) != title
-        ]
+        """审批人看过以后采集箱又变了就停下：标题、SKU、售价、币种任何一样不同都不发。"""
+        found = [f"商品 {d} 标题已变化" for d, title in snapshot.get("titles", {}).items()
+                 if proposal.current.get("titles", {}).get(d) != title]
+        for d, box in snapshot.get("prices", {}).items():
+            before = proposal.current.get("prices", {}).get(d)
+            if not box or before is None:
+                found.append(f"商品 {d} 的售价读不到，或者是旧版本提交的提案，没有核对过售价")
+                continue
+            for key in sorted(set(before) | set(box)):
+                if before.get(key) != box.get(key) or box.get(key) is None:
+                    found.append(f"商品 {d} 的 SKU「{key}」采集箱售价从 {before.get(key) or '没有'} 变成 {box.get(key) or '没有'}")
+        if snapshot.get("currencies", {}) != proposal.current.get("currencies", {}):
+            found.append("采集箱的币种已变化")
+        return found
+
+    def _write_prices(self, proposal: Proposal) -> None:
+        """审批人改过价：先把采集箱改成他批准的价格，再读回来核对。改不成就不发布。"""
+        wanted: dict[str, dict[str, float]] = {}
+        for row, item in zip(proposal.target.get("skus", []), proposal.evidence.get("定价明细", [])):
+            detail_id = str(row.get("detail_id", ""))
+            key = self._sku_key(row, proposal.current.get("prices", {}).get(detail_id, {}))
+            if key and abs((item.get("listing_price") or 0) - item["price"]) >= 0.005:
+                wanted.setdefault(detail_id, {})[key] = item["price"]
+        if not wanted:
+            return
+        if self.staging is None:
+            raise ValueError("没有采集箱写入能力，改不了售价，没有发布")
+        for detail_id, prices in wanted.items():
+            self.staging.edit_listing(proposal.task_id, int(detail_id), proposal.shop_key, sku_prices=prices)
+        now = self._read(proposal)["prices"]
+        wrong = [f"{d} {k}" for d, prices in wanted.items() for k, v in prices.items() if now.get(d, {}).get(k) != v]
+        if wrong:
+            raise ValueError(f"采集箱的售价没改成功（{'、'.join(wrong)}），没有发布")
 
     def apply(self, proposal: Proposal) -> tuple[dict[str, Any], Any]:
+        if proposal.version > 1:
+            self._write_prices(proposal)
         request = {"detail_ids": proposal.target["detail_ids"], "shop_ids": [int(proposal.shop_id)]}
         response = self.client.tiktok_publish([int(d) for d in request["detail_ids"]], request["shop_ids"])
         return request, response

@@ -17,17 +17,21 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .config import load_raw, settings_from_raw, validate_settings
 from .paths import SETTINGS_FILE
 from .config_overrides import FIELDS, REPLACE, coerce, deep_merge, dump_toml, field_for, load_overrides
+from .local_http import LocalServer
 from .memory import MemoryError, MemoryStore, file_sha256
 from .runtime import RUNTIMES, check_all
 from .store import Store, utcnow
 
 PAGE = Path(__file__).parent / "web" / "console.html"
+PET_PAGE = Path(__file__).parent / "web" / "pet.html"
+SHARED_JS = Path(__file__).parent / "web" / "shared.js"
 COOKIE = "ecom_twin_console"
+MAX_BODY = 56 * 1024 * 1024  # 附件用 base64 传，40 MB 的文件约 54 MB
 MEMORY_TYPES = ["experience", "calendar", "fact", "preference", "selection", "radar"]
 
 
@@ -347,14 +351,84 @@ class ConsoleApp:
                     for k in RUNTIMES]
         return {"conversations": convs, "runtimes": runtimes, "serve_alive": self.serve_alive()}
 
+    # ---- 发来的附件、交出去的文件 ----
+    def _receive(self, task_id: str, items: Any) -> tuple[list[str], str]:
+        """存下这条消息带的附件，返回（文件名，给分身看的说明）。有一个收不了就整条不收，免得话和图对不上。"""
+        import base64
+        import binascii
+        from . import files, guard
+        from .paths import WORKSPACES_DIR
+        if not items:
+            return [], ""
+        if not isinstance(items, list) or len(items) > files.MAX_FILES:
+            raise ValueError(f"一次最多 {files.MAX_FILES} 个文件")
+        try:
+            decoded = [(files.safe_name(f["name"]), base64.b64decode(f["data"], validate=True)) for f in items]
+        except (KeyError, TypeError, binascii.Error) as e:
+            raise ValueError("附件没传完整，请重新选一次") from e
+        paths = [p for name, data in decoded for p in files.receive(WORKSPACES_DIR / task_id, name, data)]
+        warning = guard.check_files(self.store, task_id, "附件", paths)
+        return [name for name, _ in decoded], "\n".join(filter(None, [warning, files.prompt_note(paths)]))
+
+    @staticmethod
+    def _shown(msg: str, names: list[str]) -> str:
+        return "\n".join(filter(None, [msg, f"（附件：{'、'.join(names)}）" if names else ""]))
+
+    def _files_json(self, task_id: str) -> list[dict]:
+        return [{"id": f["id"], "name": f["name"], "note": f["withheld"] or "", "created_at": f["created_at"]} for f in self.store.task_files(task_id)]
+
+    def file_path(self, file_id: str) -> Path | None:
+        """按编号找分身交出来的文件；只认登记过、而且还在任务工作目录里的。"""
+        from .paths import WORKSPACES_DIR
+        item = self.store.get_task_file(int(file_id)) if str(file_id).isdigit() else None
+        path = Path(item["path"]).resolve() if item else None
+        return path if path and WORKSPACES_DIR.resolve() in path.parents and path.is_file() else None
+
+    def file_content(self, file_id: str) -> tuple[bytes, str] | None:
+        path = self.file_path(file_id)
+        return (path.read_bytes(), path.name) if path else None
+
+    # ---- 审批 ----
+    def proposals_view(self, task_id: str = "") -> list[dict]:
+        from .approval import view
+        from .models import ProposalStatus
+        settings = settings_from_raw(load_raw(self.settings_path))
+        items = self.store.proposals_for_task(task_id) if task_id else self.store.list_proposals(ProposalStatus.PENDING)
+        return [view(p, self.store, settings) for p in items if p.status == ProposalStatus.PENDING]
+
+    def proposal_decide(self, pid: str, body: dict[str, Any]) -> tuple[int, Any]:
+        """控制台只登记决定，由任务服务校验身份、过期、双人审批后执行，和飞书里回复批准走同一段代码。"""
+        from .approval import REASONS, SELF_CLICK, agent_can_click
+        from .models import ProposalStatus
+        p = self.store.get_proposal(pid)
+        if p is None:
+            return 404, {"error": "没有这个提案"}
+        kind, reason = body.get("kind"), (body.get("reason") or "").strip()
+        if kind not in ("approve", "reject"):
+            return 400, {"error": "只能批准或拒绝"}
+        if kind == "reject" and reason not in [r.value for r in REASONS]:
+            return 400, {"error": "拒绝要选一个原因，分身会按原因改"}
+        if p.status != ProposalStatus.PENDING:
+            return 409, {"error": f"{pid} 现在是「{p.status.value}」，不用再批"}
+        if body.get("version") != p.version:
+            return 409, {"error": "这个提案刚改过，看一眼最新的再批"}
+        if agent_can_click(settings_from_raw(load_raw(self.settings_path)), self.store):
+            return 409, {"error": SELF_CLICK}
+        if not self.serve_alive():
+            return 409, {"error": "任务服务没在运行，批了也不会执行。先启动 ecom-twin serve"}
+        if not self.store.add_console_decision(pid, kind, reason, str(body.get("note") or "").strip()[:300], p.version):
+            return 409, {"error": "刚才已经点过了，正在处理"}
+        self.store.audit("proposal", pid, f"console_{kind}", "console", {"reason": reason})
+        return 200, {"ok": True}
+
     def chat_send(self, body: dict[str, Any]) -> tuple[int, Any]:
         from .dispatcher import enqueue_prompt
-        from .models import TaskSource
+        from .models import TaskSource, TaskStatus
         from .paths import WORKSPACES_DIR
         from .runtime import RUNTIMES
         from .tasks import title_from_text
         msg = (body.get("message") or "").strip()
-        if not msg:
+        if not msg and not body.get("files"):
             return 400, {"error": "说点什么吧"}
         app = self._task_app()
         cid = (body.get("conversation_id") or "").strip()
@@ -367,12 +441,18 @@ class ConsoleApp:
             runtime = body.get("runtime") or app.settings.runtime.default
             if runtime not in RUNTIMES:
                 return 400, {"error": f"不认识的底座：{runtime}"}
-            task = app.tasks.create(title_from_text(msg), TaskSource.CHAT, "待定", owner=app.settings.feishu.owner_open_id)
+            task = app.tasks.create(title_from_text(msg) or "看一下附件", TaskSource.CHAT, "待定", owner=app.settings.feishu.owner_open_id)
             task.runtime = runtime
             self.store.save_task(task)
             resume = False
-        self.store.add_chat_message(task.id, "user", msg)
-        enqueue_prompt(app, WORKSPACES_DIR, task.id, self.CHAT_PREFIX.format(msg=msg), resume=resume)
+        try:
+            names, note = self._receive(task.id, body.get("files"))
+        except ValueError:
+            if not resume:  # 附件收不了，刚建的对话不留空壳
+                app.tasks.set_status(task.id, TaskStatus.CLOSED)
+            raise
+        self.store.add_chat_message(task.id, "user", self._shown(msg, names))
+        enqueue_prompt(app, WORKSPACES_DIR, task.id, self.CHAT_PREFIX.format(msg=msg or "（只发了附件）") + note, resume=resume)
         return 200, {"conversation_id": task.id, "serve_alive": self.serve_alive()}
 
     def chat_get(self, cid: str) -> tuple[int, Any]:
@@ -386,8 +466,24 @@ class ConsoleApp:
                   for d in self.store.drafts_for_task(cid)]
         return 200, {"id": cid, "title": task.title, "runtime": task.runtime, "status": task.status.value,
                      "busy": busy, "queue_state": q.get("state", ""), "drafts": drafts,
+                     "blocker": task.blocker if q.get("not_before") and q.get("state") == "queued" else "",
+                     "files": self._files_json(cid), "proposals": self.proposals_view(cid),
                      "messages": [{"role": m["role"], "text": m["text"], "created_at": m["created_at"].isoformat()}
                                   for m in self.store.list_chat_messages(cid)]}
+
+    # ---- 桌面小人（ecom-twin pet） ----
+    PET_NEWS_DAYS = 7
+
+    def pet_view(self) -> dict[str, Any]:
+        """小人隔几秒问一次：在忙几件、哪些任务有动静。对话类任务不算，它的回复直接出现在对话框里。"""
+        from datetime import timedelta
+        from .models import TaskSource
+        tasks = self.store.list_tasks(since=utcnow() - timedelta(days=self.PET_NEWS_DAYS))
+        news = [{"id": t.id, "title": t.title, "status": t.status.value,
+                 "note": (t.blocker or t.waiting or t.conclusion or "")[:80]}
+                for t in tasks if t.source != TaskSource.CHAT]
+        return {"serve_alive": self.serve_alive(), "tasks": news,
+                "busy": sum(t.status.value in self.RUNNING for t in tasks)}
 
     # ---- 看板拖拽（照 Multica：任意卡片拖到任意一列改状态，同一列里拖动排序） ----
     RUNNING = ("进行中", "执行中")
@@ -402,12 +498,14 @@ class ConsoleApp:
         if task is None:
             return 404, {"error": "任务不存在"}
         text = (body.get("text") or "").strip()
-        if not text:
+        if not text and not body.get("files"):
             return 400, {"error": "说点什么吧"}
-        self.store.add_chat_message(task_id, "user", text)
+        names, note = self._receive(task_id, body.get("files"))
+        self.store.add_chat_message(task_id, "user", self._shown(text, names))
+        text = text or "（只发了附件）"
         prompt = (self.CHAT_PREFIX.format(msg=text) if task.source == TaskSource.CHAT
                   else f"负责人在控制台的任务详情里补充：\n{text}\n\n按这条接着处理，做完照常汇报。")
-        enqueue_prompt(self._task_app(), WORKSPACES_DIR, task_id, prompt, resume=True)
+        enqueue_prompt(self._task_app(), WORKSPACES_DIR, task_id, prompt + note, resume=True)
         self.store.audit("task", task_id, "console_reply", "console")
         alive = self.serve_alive()
         where = "回复会显示在这里" if task.source == TaskSource.CHAT else "分身的汇报会回到飞书原来的 thread，这里也能看到交付结果"
@@ -434,6 +532,7 @@ class ConsoleApp:
                 note = "已放回待处理，不会自动跑"
             elif to == "running":
                 enqueue_prompt(app, WORKSPACES_DIR, task_id, "负责人在控制台看板上把任务拖到了「进行中」，请接着处理。", resume=True)
+                self.store.defer_task(task_id, None)  # 在等额度恢复的：手动拖过来就是现在要跑
                 note = "已让分身接着处理" + ("" if self.serve_alive() else "，但任务服务没在运行，启动后才会执行")
             elif to == "waiting":
                 app.tasks.set_status(task_id, TaskStatus.WAITING, blocker=task.blocker or "负责人在看板上标为待确认")
@@ -519,6 +618,15 @@ class ConsoleApp:
                 return 200, {"tasks": [{**task_json(task), "rank": ranks.get(task.id)} for task in self.store.list_tasks()]}
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "reply" and method == "POST":
                 return self.task_reply(parts[1], body)
+            if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "stop" and method == "POST":
+                from .tasks import stop_task
+                if self.store.get_task(parts[1]) is None:
+                    return 404, {"error": "任务不存在"}
+                return 200, {"ok": True, "note": stop_task(self._task_app(), parts[1])}
+            if parts == ["proposals"] and method == "GET":
+                return 200, {"proposals": self.proposals_view()}
+            if len(parts) == 3 and parts[0] == "proposals" and parts[2] == "decide" and method == "POST":
+                return self.proposal_decide(parts[1], body)
             if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "move" and method == "POST":
                 return self.task_move(parts[1], body)
             if len(parts) == 2 and parts[0] == "tasks" and method == "GET":
@@ -533,7 +641,10 @@ class ConsoleApp:
                             for m in self.store.list_chat_messages(task.id)]
                 return 200, {"task": task_json(task), "steps": steps, "messages": messages,
                              "busy": q.get("state") in ("queued", "running"), "queue_state": q.get("state", ""),
+                             "files": self._files_json(task.id), "proposals": self.proposals_view(task.id),
                              "serve_alive": self.serve_alive()}
+            if parts == ["pet"] and method == "GET":
+                return 200, self.pet_view()
             if parts == ["memories"] and method == "GET":
                 graph = self.memory.graph()
                 return 200, {"memories": [memory_json(m, graph) for m in self.memory.all()], "types": MEMORY_TYPES,
@@ -728,17 +839,34 @@ def make_handler(app: ConsoleApp, token: str, review_token: str = "") -> type[Ba
         def _handle(self, method: str) -> None:
             url = urlparse(self.path)
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
-            if url.path == "/" and method == "GET":
+            if url.path in ("/", "/pet") and method == "GET":
                 supplied = query.get("token", "")
                 if role_of(supplied):  # 用带令牌的链接登录，然后去掉令牌
                     self._send(HTTPStatus.FOUND, b"", "text/plain", {
-                        "Location": "/",
+                        "Location": url.path,
                         "Set-Cookie": f"{COOKIE}={supplied}; HttpOnly; SameSite=Strict; Path=/"})
                     return
                 if not self._role():
                     self._send(401, "未登录：请使用启动时打印的带令牌链接打开控制台".encode(), "text/plain; charset=utf-8")
                     return
-                self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+                page = PET_PAGE if url.path == "/pet" else PAGE
+                self._send(200, page.read_bytes(), "text/html; charset=utf-8")
+                return
+            if url.path == "/shared.js" and method == "GET":
+                self._send(200, SHARED_JS.read_bytes(), "text/javascript; charset=utf-8")
+                return
+            if url.path == "/pet-figure" and method == "GET" and self._role():
+                from .pet import read_figure
+                figure = read_figure()
+                self._send(200, *figure) if figure else self._send(404, {"error": "没有换过形象"})
+                return
+            if url.path.startswith("/files/") and method == "GET" and self._role():
+                found = app.file_content(url.path.removeprefix("/files/"))
+                if found:  # 一律当附件下载，不在控制台的域名下打开
+                    self._send(200, found[0], "application/octet-stream", {
+                        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(found[1])}"})
+                else:
+                    self._send(404, {"error": "文件不在了"})
                 return
             if not url.path.startswith("/api/"):
                 self._send(404, {"error": "not found"})
@@ -758,6 +886,10 @@ def make_handler(app: ConsoleApp, token: str, review_token: str = "") -> type[Ba
             length = int(self.headers.get("Content-Length") or 0)
             if url.path.startswith("/api/noon/") and not 0 <= length <= 8 * 1024 * 1024:
                 self._send(413, {"error": "请求过大，请分批导入"})
+                return
+            if not 0 <= length <= MAX_BODY:
+                self.close_connection = True
+                self._send(413, {"error": "附件太大，单个不超过 20 MB，总共不超过 40 MB"})
                 return
             if length:
                 try:
@@ -795,6 +927,6 @@ def make_server(store: Store, memory: MemoryStore, host: str = "127.0.0.1", port
     """返回 (server, 负责人令牌)；运营令牌在 server.review_token。"""
     token = token or secrets.token_urlsafe(24)
     review_token = review_token or secrets.token_urlsafe(24)
-    server = ThreadingHTTPServer((host, port), make_handler(ConsoleApp(store, memory, settings_path), token, review_token))
+    server = LocalServer((host, port), make_handler(ConsoleApp(store, memory, settings_path), token, review_token))
     server.review_token = review_token  # type: ignore[attr-defined]
     return server, token

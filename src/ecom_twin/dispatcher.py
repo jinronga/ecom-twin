@@ -14,7 +14,7 @@ import time
 import hashlib
 import json
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 from concurrent.futures import Executor as PoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,13 +24,14 @@ from .computer_use import (ALLOWED_TOOLS as COMPUTER_TOOLS, SERVER_NAME as COMPU
                            find_cua, prompt_section)
 from .chrome_guard import INTERACTIVE_TOOLS, READONLY_TOOLS, upstream_command, ensure_dedicated
 from .mcp_server import SERVER_NAME, tool_names
-from . import evidence
+from . import evidence, files, guard, quota
 from .memory import MemoryStore
 from .models import Proposal, TaskSource, TaskStatus
 from .sops import SopLibrary
 from .store import utcnow
 from .runtime import AgentRuntime, RunSpec
 from .task_tracker import TaskTracker
+from .tasks import STOPPED_REPLY
 
 PROMPT_FILE = Path(__file__).parent / "prompts" / "system.md"
 RETRYABLE_MARKERS = ("capacity", "quota", "rate limit", "rate_limit", "overloaded", "429", "529", "timeout",
@@ -90,12 +91,14 @@ class RunResult:
     text: str = ""
     error: str = ""
     retryable: bool = False
+    stopped: bool = False                    # 负责人叫停的，不算失败，不重试
+    resume_at: datetime | None = None        # 额度用完：到这个时间再接着跑
 
 
-def enqueue_prompt(app: Any, workroot: Path, task_id: str, prompt: str, resume: bool) -> None:
+def enqueue_prompt(app: Any, workroot: Path, task_id: str, prompt: str, resume: bool, first: bool = False) -> None:
     """把一轮提示词放进任务队列。任务服务每秒领一次队列，所以别的进程（控制台、MCP）也能用它派活；
     合并和领取都在跨进程写事务里做（store.enqueue_merged / claim_next_task），不会把上一轮重跑一遍。"""
-    app.store.enqueue_merged(task_id, Path(workroot) / task_id, prompt, resume)
+    app.store.enqueue_merged(task_id, Path(workroot) / task_id, prompt, resume, first)
     app.tasks.set_status(task_id, TaskStatus.QUEUED)
 
 
@@ -140,6 +143,8 @@ class Dispatcher:
     def _message_prompt(self, msg: dict[str, Any], task_id: str) -> str:
         """把飞书消息转换为任务提示；图片只传本地附件路径，不把图片内容写日志。"""
         text = (msg.get("prompt_content") or msg.get("content") or "").strip()
+        if msg.get("file_keys"):
+            return self._file_prompt(msg, task_id)
         if not (msg.get("image_keys") or msg.get("image_key")):
             return text
         image_keys = list(msg.get("image_keys") or [])
@@ -158,6 +163,30 @@ class Dispatcher:
                 return "负责人在飞书发送了一张图片，但图片附件下载失败，请告知负责人稍后重试。"
         return (f"负责人在飞书发送了 {len(paths)} 张图片。请读取任务工作目录中的图片附件，先脱敏再处理。"
                 f"附带文字说明：{text}\n附件路径：" + ", ".join(str(path) for path in paths))
+
+    def _file_prompt(self, msg: dict[str, Any], task_id: str) -> str:
+        """飞书发来的文件：下载、核对类型，表格转出 CSV。收不了的把原因写给分身，由它告诉对方。"""
+        paths, problems, warnings = [], [], []
+        for item in msg["file_keys"]:
+            name = item["name"]
+            try:
+                if Path(files.safe_name(name)).suffix not in files.ACCEPTED:
+                    raise ValueError(f"「{name}」收不了：{files.ACCEPT_HINT}")
+                raw = self.workroot / task_id / "attachments" / f".incoming-{hashlib.sha256(item['key'].encode()).hexdigest()[:12]}"
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                raw = self.app.feishu.download_file(msg.get("message_id", ""), item["key"], raw)
+                try:
+                    received = files.receive(self.workroot / task_id, name, raw.read_bytes())
+                    paths += received
+                    warnings.append(guard.check_files(self.app.store, task_id, f"文件「{name}」", received))
+                finally:
+                    raw.unlink(missing_ok=True)
+            except ValueError as e:
+                problems.append(str(e))
+            except Exception:  # noqa: BLE001 —— 下载失败要让对方知道，不能当没收到
+                problems.append(f"「{name}」下载失败，请对方重发")
+        return "\n".join([w for w in warnings if w] + ([files.prompt_note(paths, "对方")] if paths else [])
+                         + [f"（对方发来的文件没收到：{p}。请转告。）" for p in problems])
 
     def handle_message(self, msg: dict[str, Any]) -> str | None:
         """处理一条非审批消息：交给消息入口（过滤、攒批、合并、驱动）。立即处理时返回回执。"""
@@ -180,9 +209,23 @@ class Dispatcher:
     INTERRUPTED_NOTE = ("（上一轮做到一半时服务重启被中断了。先看任务卡里的提案状态和看板上的步骤，"
                         "已经提交过的提案不要重复提交，从中断的地方接着做。）\n")
 
+    QUOTA_NOTE = ("（上一轮做到一半额度用完了，现在额度已恢复。先看任务卡里的提案状态和看板上的步骤，"
+                  "已经做过的、已经提交过的提案不要重复，接着做完。）\n")
+    STOPPED = "负责人叫停了，等你说下一步"
+
+    def stop_task(self, task_id: str) -> str:
+        from .tasks import stop_task
+        return stop_task(self.app, task_id)
+
     def recover_interrupted(self) -> list[str]:
         """服务启动时恢复上次被中断的任务：重新排队，提示词前面加一句中断说明，防止重复提交提案。"""
         recovered = []
+        for run in self.app.store.active_runs():
+            queue = self.app.store.get_task_queue(run["task_id"]) or {}
+            if queue.get("state") == "queued":  # 跑着的时候又来了补充：断掉的那轮放回前面，两句都不丢
+                enqueue_prompt(self.app, self.workroot, run["task_id"], self.INTERRUPTED_NOTE + run["prompt"], bool(run["resume"]), first=True)
+                recovered.append(run["task_id"])
+            self.app.store.end_run(run["task_id"])
         for item in self.app.store.recover_interrupted_queue():
             task_id = item["task_id"]
             path = Path(item["prompt_path"])
@@ -230,7 +273,7 @@ class Dispatcher:
             with self._guard:
                 self._queue_active = False
             # A message may have arrived between the last claim and release.
-            if not self.app.store.queue_paused() and self.app.store.list_task_queue(('queued',)):
+            if not self.app.store.queue_paused() and self.app.store.queue_due():
                 self.start_queue_worker()
 
     # ---- 执行 ----
@@ -303,6 +346,7 @@ class Dispatcher:
     def _spec(self, task_id: str, prompt: str) -> RunSpec:
         from .chat_context import automatic_context
         context = automatic_context(self.app, task_id)
+        context = guard.warn(context, guard.scan(context, (guard.DESTRUCTIVE,)))  # 每轮都会带同一段记录，只提醒不重复留审计
         evidence_dir = self.workroot / task_id / "evidence"
         evidence_dir.mkdir(parents=True, exist_ok=True)
         browser = getattr(self.app.settings, "browser", None)
@@ -332,10 +376,10 @@ class Dispatcher:
             # interactive（默认，2026-10-30 负责人决定和数字分身一样）经 chrome_guard 代理全部放开；
             # 关掉时只能截图和读页面。公开网页另有 capture_page（有域名白名单）
             if browser.interactive:
-                guard = ["-m", "ecom_twin.chrome_guard", "--task", task_id, "--workdir", str(self.workroot / task_id)]
+                chrome_args = ["-m", "ecom_twin.chrome_guard", "--task", task_id, "--workdir", str(self.workroot / task_id)]
                 if self.config_path:
-                    guard += ["--config", self.config_path]
-                mcp_servers["chrome-devtools"] = {"command": sys.executable, "args": guard}
+                    chrome_args += ["--config", self.config_path]
+                mcp_servers["chrome-devtools"] = {"command": sys.executable, "args": chrome_args}
                 chrome_tools = INTERACTIVE_TOOLS
             else:
                 upstream = upstream_command(browser, self.workroot / task_id)
@@ -359,6 +403,7 @@ class Dispatcher:
             mcp_servers=mcp_servers,
             allowed_tools=allowed_tools,
             shell_commands=list(cu.shell_commands) if cu.applescript else [],
+            should_stop=lambda: self.app.store.stop_requested(task_id),
             shell_guard=([sys.executable, "-m", "ecom_twin.shell_guard", "--task", task_id]
                          + (["--config", self.config_path] if self.config_path else [])) if cu.applescript else [],
         )
@@ -390,7 +435,12 @@ class Dispatcher:
         if usage["in"] or usage["out"] or usage["cost"] is not None:
             self.app.store.add_usage(self.app.store.get_task(task_id), key, usage["in"], usage["out"], usage["cost"])
         error = "；".join(e for e in errors if e)
-        return RunResult(ok, texts[-1] if texts else "", error, is_retryable(error))
+        text = texts[-1] if texts else ""
+        if self.app.store.stop_requested(task_id):
+            return RunResult(False, text, error, stopped=True)
+        until = quota.resume_at(error) or (quota.resume_at(text) if quota.is_notice(text) else None)
+        return RunResult(ok and until is None, text, error or (text if until else ""), is_retryable(error) and until is None,
+                         resume_at=until)
 
     def _consume(self, runtime: AgentRuntime, key: str, task_id: str, spec: RunSpec, resume_id: str | None,
                  texts: list, errors: list, usage: dict) -> None:
@@ -439,13 +489,22 @@ class Dispatcher:
     def run_task(self, task_id: str, prompt: str, resume: bool) -> RunResult:
         # 同一任务串行：连续两条回复不会同时续跑同一个会话
         with self._task_lock(task_id):
-            return self._run_task(task_id, prompt, resume)
+            self.app.store.clear_stop(task_id)  # 上一轮留下的标记不能误停这一轮；先清再登记，登记以后的叫停才算这一轮的
+            self.app.store.begin_run(task_id, prompt, resume)
+            try:
+                return self._run_task(task_id, prompt, resume)
+            finally:
+                self.app.store.end_run(task_id)
 
     def _run_task(self, task_id: str, prompt: str, resume: bool) -> RunResult:
         started = utcnow()
         settings = self.app.settings.runtime
         task = self.app.store.get_task(task_id)
-        self.app.tasks.set_status(task_id, TaskStatus.RUNNING)
+        if not prompt.startswith((self.QUOTA_NOTE, self.INTERRUPTED_NOTE)):  # 接着做的那轮，前半截交的文件算这一轮的
+            self.app.store.withhold_files(task_id, "上一轮没发出去的")
+        # 「额度用完，几点接着跑」「叫停了」这类提示到这里就过时了
+        stale = task.blocker.startswith("额度用完了") or task.blocker == self.STOPPED
+        self.app.tasks.set_status(task_id, TaskStatus.RUNNING, blocker="" if stale else None)
         # 记忆只注入索引，正文由 agent 按这一轮要做的动作自己读（对照数字分身：强制召回试过又撤回了，
         # 按话题塞进来的正文常常不是这一轮要用的，反而挤掉上下文）
         # 控制台对话在建单时就选了底座，第一轮也按选的跑
@@ -457,7 +516,13 @@ class Dispatcher:
         # 功能2：开始跟踪任务运行
         run = self.task_tracker.start(task_id, prompt, resume, primary)
 
+        waits = []  # 各底座的额度几点恢复
         for i, key in enumerate(order):
+            blocked = self._quota_until(key)
+            if blocked:  # 刚才别的任务已经撞过额度：不用再试一次才知道
+                result = RunResult(False, error=f"{key} 额度用完了", resume_at=blocked)
+                waits.append(blocked)
+                continue
             try:
                 runtime = self.runtime_factory(key)
             except ValueError as e:
@@ -476,11 +541,14 @@ class Dispatcher:
                     task = self.app.store.get_task(task_id)
                     run.run_id = task.session_id or ""
 
+                if result.resume_at:
+                    waits.append(result.resume_at)
+                    self.app.store.kv_set(f"quota:{key}", result.resume_at.isoformat())
                 if result.ok or not result.retryable:
                     break
                 if attempt + 1 < settings.max_retries_before_switch:
                     self.sleep(RETRY_DELAY_SEC)
-            if result.ok:
+            if result.ok or result.stopped:
                 break
             if i + 1 < len(order):
                 # 功能2：记录切底座次数
@@ -495,11 +563,54 @@ class Dispatcher:
                 if resume:  # 换底座后拿不到原会话，带上任务背景从头处理
                     spec = self._spec(task_id, f"（接续任务 {task_id}，此前由其他底座处理）\n{prompt}")
 
+        if result.ok:
+            self.app.store.kv_set(f"quota_defers:{task_id}", "0")
+        elif waits and not result.stopped and self._defer(task_id, prompt, resume, min(waits)):
+            self.task_tracker.finish(run, outcome="deferred", error=result.error)
+            return result
         self._finish(task_id, result, run, started)
         return result
 
+    def _quota_until(self, key: str) -> datetime | None:
+        saved = self.app.store.kv_get(f"quota:{key}")
+        until = datetime.fromisoformat(saved) if saved else None
+        return until if until and until > utcnow() else None
+
+    def _defer(self, task_id: str, prompt: str, resume: bool, until: datetime) -> bool:
+        """额度用完：重新排队，到点自动接着跑，并告诉负责人几点。连着等了太多次就不再等，按失败处理。"""
+        store = self.app.store
+        count = int(store.kv_get(f"quota_defers:{task_id}") or 0) + 1
+        if count > quota.MAX_DEFERS:
+            return False
+        store.kv_set(f"quota_defers:{task_id}", str(count))
+        task = store.get_task(task_id)
+        note = "" if prompt.startswith(self.QUOTA_NOTE) else self.QUOTA_NOTE
+        with self._queue_lock:
+            enqueue_prompt(self.app, self.workroot, task_id, note + prompt, resume or bool(task.session_id), first=True)
+            store.defer_task(task_id, until)
+        when = quota.spoken(until)
+        self.app.tasks.set_status(task_id, TaskStatus.QUEUED, blocker=f"额度用完了，{when} 自动接着跑")
+        store.audit("task", task_id, "quota_deferred", "system", {"until": until.isoformat(), "count": count})
+        text = f"AI 额度用完了，{when} 恢复后我自动接着做，不用重发。"
+        if task.source == TaskSource.CHAT:
+            store.add_chat_message(task_id, "assistant", text)
+        else:
+            self.app.store.link_report(self.outbound.to_task(task_id, f"[{task_id}] {task.title}\n{text}", "report"), task_id)
+        return True
+
     def _finish(self, task_id: str, result: RunResult, run: Any = None, started=None) -> None:
         task = self.app.store.get_task(task_id)
+        if not result.ok:
+            self.app.store.withhold_files(task_id, "叫停时的半成品" if result.stopped else "这一轮没做完")
+        if result.stopped:
+            self.app.store.clear_stop(task_id)
+            self.app.tasks.set_status(task_id, TaskStatus.WAITING, blocker=self.STOPPED)
+            self.app.store.audit("task", task_id, "stopped", "owner")
+            if run:
+                self.task_tracker.finish(run, outcome="stopped")
+            if task.source == TaskSource.CHAT or self.app.store.list_chat_messages(task_id):
+                self.app.store.add_chat_message(task_id, "assistant", STOPPED_REPLY)
+            return
         triage = None
         if result.ok:
             triage, report = parse_triage(result.text)
@@ -516,6 +627,7 @@ class Dispatcher:
             else:
                 self.app.tasks.set_status(task_id, task.status, conclusion=report[:500])
             body = report or "（本轮没有输出结论）"
+            body += guard.report_note(self.app.store, task_id)
         else:
             self.app.tasks.set_status(task_id, TaskStatus.FAILED, blocker=result.error[:500])
             body = f"处理失败：{result.error or '未知错误'}"
@@ -559,6 +671,27 @@ class Dispatcher:
         msg_id = self.outbound.to_task(task_id, text, "report")
         self.app.store.link_report(msg_id, task_id)
         self._attach_evidence(task_id, msg_id, images)
+        self._attach_files(task_id, msg_id)
+
+    def _attach_files(self, task_id: str, report_id: str) -> None:
+        """这一轮交出来的表格和文件跟在汇报下面发。发不出去的说清楚，控制台里照样能下载。"""
+        failed = []
+        items = self.app.store.task_files(task_id, unsent=True)
+        if items and self.app.store.get_task(task_id).origin_chat_type == "group":
+            # 群里的人不一定都该看到成本、库存这些：文件只私聊负责人，要不要转到群里由他定
+            owner = self.app.store.get_task(task_id).owner or self.app.settings.feishu.owner_open_id
+            report_id = self.app.feishu.send_text(owner, f"[{task_id}] 做好的文件在下面，只发给了你，没有发到群里：{'、'.join(i['name'] for i in items)}")
+            self.app.store.link_report(report_id, task_id)
+        for item in items:
+            try:
+                self.outbound.file_to(task_id, report_id, item["path"])
+                self.app.store.mark_file_sent(item["id"])
+            except Exception as e:  # noqa: BLE001
+                self.app.store.audit("task", task_id, "file_upload_failed", "system", {"name": item["name"], "error": str(e)[:300]})
+                failed.append(f"{item['name']}（{str(e)[:120]}）")
+        if failed:
+            self.outbound.to_task(task_id, f"[{task_id}] 文件没发出来：{'；'.join(failed)}。可以在控制台的任务详情里下载。",
+                                  "report", reply_to=report_id)
 
     def _record_triage(self, task_id: str, triage: Triage | None) -> None:
         """第一行存档：waiting 写进任务（入口合并判断用），整行进审计。没按格式写也记一笔，方便复盘提示词。"""

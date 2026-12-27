@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS task_queue (
     enqueued_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT,
-    error TEXT
+    error TEXT,
+    not_before TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_task_queue_order ON task_queue(state, enqueued_at);
 CREATE TABLE IF NOT EXISTS steps (
@@ -90,7 +91,14 @@ CREATE TABLE IF NOT EXISTS proposals (
     expires_at TEXT, approver TEXT, decided_at TEXT,
     reject_reason TEXT, reject_note TEXT,
     card_message_id TEXT, reminded INTEGER DEFAULT 0,
-    executed_at TEXT, result TEXT, created_at TEXT, approvals TEXT
+    executed_at TEXT, result TEXT, created_at TEXT, approvals TEXT,
+    version INTEGER DEFAULT 1, rev INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS proposal_cards (
+    message_id TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (message_id, proposal_id)
 );
 CREATE INDEX IF NOT EXISTS idx_proposals_card ON proposals(card_message_id);
 CREATE TABLE IF NOT EXISTS executions (
@@ -284,6 +292,32 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     text TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS active_runs (
+    task_id TEXT PRIMARY KEY,
+    prompt TEXT NOT NULL,
+    resume INTEGER NOT NULL,
+    started_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    withheld TEXT
+);
+CREATE TABLE IF NOT EXISTS console_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    proposal_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    reason TEXT,
+    note TEXT,
+    version INTEGER,
+    created_at TEXT NOT NULL,
+    done_at TEXT,
+    receipt TEXT
+);
 CREATE TABLE IF NOT EXISTS memory_drafts (
     id TEXT PRIMARY KEY,
     task_id TEXT,
@@ -323,6 +357,27 @@ def _j(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
 
 
+class _Result:
+    """已经取完的查询结果，用法和 sqlite3 的游标一样。"""
+
+    def __init__(self, rows: list, rowcount: int, lastrowid: int | None):
+        self._rows, self._next = rows, 0
+        self.rowcount, self.lastrowid = rowcount, lastrowid
+
+    def fetchone(self):
+        if self._next >= len(self._rows):
+            return None
+        self._next += 1
+        return self._rows[self._next - 1]
+
+    def fetchall(self) -> list:
+        rest, self._next = self._rows[self._next:], len(self._rows)
+        return rest
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
 class _LockedConnection:
     """给共享连接加可重入锁：serve 里消息线程、定时线程、任务线程共用一个连接，
     `with conn:` 事务期间持锁，保证事务不被其他线程的写入穿插。"""
@@ -332,8 +387,11 @@ class _LockedConnection:
         self._lock = threading.RLock()
 
     def execute(self, *args):
+        """查询结果在锁里一次取完。只锁 execute 不够：几个线程跑同一句 SQL 时共用一个底层游标，
+        出了锁再 fetch，会取到别的线程那一行，甚至半行空值。"""
         with self._lock:
-            return self._conn.execute(*args)
+            cursor = self._conn.execute(*args)
+            return _Result(cursor.fetchall() if cursor.description else [], cursor.rowcount, cursor.lastrowid)
 
     def executescript(self, script: str):
         with self._lock:
@@ -378,6 +436,10 @@ def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
     for key, inner in value.items():
         out.update(_flatten(inner, f"{prefix}.{key}" if prefix else str(key)))
     return out
+
+class StaleProposal(Exception):
+    """提案在读出来以后被别人改过。"""
+
 
 class Store:
     def __init__(self, db_path: str | Path):
@@ -549,18 +611,36 @@ class Store:
         用跨进程写事务：控制台正在往同一行合并消息时，要么先合并完再领，要么先领走、合并的另起一轮。"""
         with self.conn.immediate() as conn:
             row = conn.execute(
-                "SELECT * FROM task_queue WHERE state='queued' ORDER BY enqueued_at, rowid LIMIT 1"
+                "SELECT * FROM task_queue WHERE state='queued' AND (not_before IS NULL OR not_before<=?) "
+                "ORDER BY enqueued_at, rowid LIMIT 1", (_ts(utcnow()),)
             ).fetchone()
             if not row:
                 return None
             now = _ts(utcnow())
-            conn.execute("UPDATE task_queue SET state='running', started_at=? WHERE task_id=?", (now, row['task_id']))
+            conn.execute("UPDATE task_queue SET state='running', started_at=?, not_before=NULL WHERE task_id=?", (now, row['task_id']))
             result = dict(row)
             result['state'], result['started_at'] = 'running', now
             return result
 
-    def enqueue_merged(self, task_id: str, workdir: Path, prompt: str, resume: bool) -> str:
+    # ---- 正在跑的这一轮。队列里同一个任务只有一行，跑着的时候又来消息会把它改成「排队」，所以另外记 ----
+    def begin_run(self, task_id: str, prompt: str, resume: bool) -> None:
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO active_runs VALUES(?,?,?,?)", (task_id, prompt, int(resume), _ts(utcnow())))
+
+    def end_run(self, task_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM active_runs WHERE task_id=?", (task_id,))
+
+    def active_run(self, task_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM active_runs WHERE task_id=?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def active_runs(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM active_runs ORDER BY started_at").fetchall()]
+
+    def enqueue_merged(self, task_id: str, workdir: Path, prompt: str, resume: bool, first: bool = False) -> str:
         """排一轮提示词。还没开跑的同一任务又来一条：并进同一轮（前面的不丢）；已经开跑了：另起一轮。
+        first：这一轮比排着的更早（被中断或额度用完的那轮），放在前面，后来的补充仍然是「随后」说的。
         每次写一个新文件，不覆盖可能正被读取的旧文件；判断和写入在同一个跨进程写事务里。"""
         import time as _time
         workdir.mkdir(parents=True, exist_ok=True)
@@ -570,7 +650,8 @@ class Store:
             if row and row["state"] == "queued":
                 try:
                     earlier = json.loads(Path(row["prompt_path"]).read_text(encoding="utf-8"))
-                    payload = {"prompt": f"{earlier['prompt']}\n\n（随后又补充）\n{prompt}", "resume": earlier["resume"]}
+                    pair = (prompt, earlier["prompt"]) if first else (earlier["prompt"], prompt)
+                    payload = {"prompt": "\n\n（随后又补充）\n".join(pair), "resume": resume if first else earlier["resume"]}
                 except (OSError, ValueError, KeyError):
                     pass
             path = workdir / f"queue_prompt-{_time.time_ns()}.json"
@@ -609,10 +690,33 @@ class Store:
     def cancel_task_queue(self, task_id: str) -> bool:
         with self.conn:
             cur = self.conn.execute(
-                "UPDATE task_queue SET state='cancelled', finished_at=? WHERE task_id=? AND state='queued'",
+                "UPDATE task_queue SET state='cancelled', finished_at=?, not_before=NULL WHERE task_id=? AND state='queued'",
                 (_ts(utcnow()), task_id),
             )
         return cur.rowcount > 0
+
+    def queue_due(self) -> bool:
+        """有没有现在就能领的。等额度恢复的那些排着但没到点，不算。"""
+        return self.conn.execute("SELECT 1 FROM task_queue WHERE state='queued' AND (not_before IS NULL OR not_before<=?) "
+                                 "LIMIT 1", (_ts(utcnow()),)).fetchone() is not None
+
+    def defer_task(self, task_id: str, until: datetime | None) -> None:
+        """排着但先不跑，到点再领；until 为空就是现在就能跑。期间又来的消息照样并进同一轮。"""
+        with self.conn:
+            self.conn.execute("UPDATE task_queue SET not_before=? WHERE task_id=? AND state='queued'",
+                              (_ts(until) if until else None, task_id))
+
+    # ---- 叫停 ----
+    # 控制台和任务服务是两个进程，用库里的标记传话
+    def request_stop(self, task_id: str) -> None:
+        self.kv_set(f"stop:{task_id}", _ts(utcnow()))
+
+    def stop_requested(self, task_id: str) -> bool:
+        return bool(self.kv_get(f"stop:{task_id}"))
+
+    def clear_stop(self, task_id: str) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM kv WHERE key=?", (f"stop:{task_id}",))
 
     def requeue_task(self, task_id: str) -> bool:
         with self.conn:
@@ -666,8 +770,10 @@ class Store:
 
     # ---- proposals ----
     def save_proposal(self, p: Proposal) -> Proposal:
+        """写提案。手里的数据必须是最新的：读完以后别人（另一个线程或进程）改过，就抛 StaleProposal，不覆盖。
+        飞书和控制台可能同时在批同一个提案，靠这一条保证只有一边算数。"""
         p.created_at = p.created_at or utcnow()
-        self._upsert("proposals", {
+        row = {
             "id": p.id, "task_id": p.task_id, "shop_key": p.shop_key, "action": p.action, "target": _j(p.target),
             "desired": _j(p.desired), "rationale": p.rationale, "current": _j(p.current), "evidence": _j(p.evidence),
             "consequences": _j(p.consequences), "risk": p.risk, "method": p.method.value, "status": p.status.value,
@@ -675,8 +781,31 @@ class Store:
             "reject_reason": p.reject_reason.value if p.reject_reason else None, "reject_note": p.reject_note,
             "card_message_id": p.card_message_id, "reminded": int(p.reminded), "executed_at": _ts(p.executed_at),
             "result": _j(p.result), "created_at": _ts(p.created_at), "approvals": _j(p.approvals),
-        }, keep_on_update=("id", "task_id", "shop_key", "action", "rationale", "expires_at", "created_at"))
+            "version": p.version, "rev": p.rev + 1,
+        }
+        fixed = ("id", "task_id", "shop_key", "action", "rationale", "expires_at", "created_at")
+        with self.conn.immediate() as conn:
+            saved = conn.execute("SELECT rev FROM proposals WHERE id=?", (p.id,)).fetchone()
+            if saved is None:
+                conn.execute(f"INSERT INTO proposals({', '.join(row)}) VALUES({', '.join('?' * len(row))})", tuple(row.values()))
+            elif (saved["rev"] or 0) != p.rev:
+                raise StaleProposal(p.id)
+            else:
+                changed = {k: v for k, v in row.items() if k not in fixed}
+                conn.execute(f"UPDATE proposals SET {', '.join(f'{k}=?' for k in changed)} WHERE id=?", (*changed.values(), p.id))
+        p.rev += 1
         return p
+
+    def amend_proposal(self, proposal_id: str, **fields: Any) -> Proposal:
+        """只改和审批决定无关的字段（卡片消息、提醒过没有、回读结果）：撞上别人刚写过就读最新的再写。"""
+        while True:
+            p = self.get_proposal(proposal_id)
+            for name, value in fields.items():
+                setattr(p, name, value)
+            try:
+                return self.save_proposal(p)
+            except StaleProposal:
+                continue
 
     def _row_to_proposal(self, r: sqlite3.Row) -> Proposal:
         return Proposal(
@@ -690,7 +819,7 @@ class Store:
             reject_note=r["reject_note"] or "", card_message_id=r["card_message_id"] or "",
             reminded=bool(r["reminded"]), executed_at=_dt(r["executed_at"]),
             result=json.loads(r["result"] or "{}"), created_at=_dt(r["created_at"]),
-            approvals=json.loads(r["approvals"] or "[]"),
+            approvals=json.loads(r["approvals"] or "[]"), version=r["version"] or 1, rev=r["rev"] or 0,
         )
 
     def get_proposal(self, proposal_id: str) -> Proposal | None:
@@ -701,8 +830,19 @@ class Store:
         rows = self.conn.execute("SELECT * FROM proposals WHERE task_id=? ORDER BY id", (task_id,))
         return [self._row_to_proposal(r) for r in rows.fetchall()]
 
+    def add_card(self, message_id: str, p: Proposal) -> None:
+        """记下哪条飞书消息是哪个提案的第几版。"""
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO proposal_cards VALUES(?,?,?)", (message_id, p.id, p.version))
+
+    def card_version(self, message_id: str, proposal_id: str) -> int | None:
+        row = self.conn.execute("SELECT version FROM proposal_cards WHERE message_id=? AND proposal_id=?",
+                                (message_id, proposal_id)).fetchone()
+        return row[0] if row else None
+
     def proposals_by_card(self, message_id: str) -> list[Proposal]:
-        rows = self.conn.execute("SELECT * FROM proposals WHERE card_message_id=? ORDER BY id", (message_id,))
+        rows = self.conn.execute("SELECT * FROM proposals WHERE card_message_id=? OR id IN "
+                                 "(SELECT proposal_id FROM proposal_cards WHERE message_id=?) ORDER BY id", (message_id, message_id))
         return [self._row_to_proposal(r) for r in rows.fetchall()]
 
     def find_proposal_by_card(self, message_id: str) -> Proposal | None:
@@ -762,6 +902,12 @@ class Store:
         """某一类审计记录，新的在前（控制台「存疑」列表用）。"""
         rows = self.conn.execute("SELECT * FROM audit_log WHERE event=? ORDER BY id DESC LIMIT ?", (event, limit))
         return [dict(r) for r in rows.fetchall()]
+
+    def audits(self, entity: str, entity_id: str, event: str, since: datetime | None = None) -> list[dict]:
+        """某个对象某一类审计的明细，按发生顺序。"""
+        rows = self.conn.execute("SELECT detail FROM audit_log WHERE entity=? AND entity_id=? AND event=? AND created_at>=? "
+                                 "ORDER BY id", (entity, entity_id, event, _ts(since) if since else ""))
+        return [json.loads(r[0] or "{}") or {} for r in rows.fetchall()]
 
     def audit_events(self, entity_id: str) -> list[str]:
         rows = self.conn.execute("SELECT event FROM audit_log WHERE entity_id=? ORDER BY id", (entity_id,))
@@ -883,6 +1029,52 @@ class Store:
 
     def board_ranks(self) -> dict[str, float]:
         return {r[0]: r[1] for r in self.conn.execute("SELECT task_id, rank FROM board_order").fetchall()}
+
+    # ---- 分身交给负责人的文件 ----
+    def add_task_file(self, task_id: str, name: str, path: str) -> int:
+        with self.conn:
+            cur = self.conn.execute("INSERT INTO task_files(task_id, name, path, created_at) VALUES(?,?,?,?)",
+                                    (task_id, name, path, _ts(utcnow())))
+        return cur.lastrowid
+
+    def task_files(self, task_id: str, unsent: bool = False) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM task_files WHERE task_id=?" + (" AND sent_at IS NULL AND withheld IS NULL" if unsent else "")
+                                 + " ORDER BY id", (task_id,))
+        return [dict(r) for r in rows.fetchall()]
+
+    def get_task_file(self, file_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM task_files WHERE id=?", (file_id,)).fetchone()
+        return dict(row) if row else None
+
+    def withhold_files(self, task_id: str, why: str) -> None:
+        """这一轮没正常做完：交出来的文件不再自动发，页面上还能打开，注明为什么。"""
+        with self.conn:
+            self.conn.execute("UPDATE task_files SET withheld=? WHERE task_id=? AND sent_at IS NULL AND withheld IS NULL", (why, task_id))
+
+    def mark_file_sent(self, file_id: int) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE task_files SET sent_at=? WHERE id=?", (_ts(utcnow()), file_id))
+
+    # ---- 控制台里点的批准 / 拒绝：控制台只登记，任务服务来执行 ----
+    def add_console_decision(self, proposal_id: str, kind: str, reason: str = "", note: str = "", version: int = 1) -> bool:
+        """登记一个决定。同一个提案已经有一个还没处理，就不再登记（防连点）。"""
+        with self.conn.immediate() as conn:
+            if conn.execute("SELECT 1 FROM console_decisions WHERE proposal_id=? AND done_at IS NULL", (proposal_id,)).fetchone():
+                return False
+            conn.execute("INSERT INTO console_decisions(proposal_id, kind, reason, note, version, created_at) VALUES(?,?,?,?,?,?)",
+                         (proposal_id, kind, reason, note, version, _ts(utcnow())))
+            return True
+
+    def pending_console_decisions(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM console_decisions WHERE done_at IS NULL ORDER BY id").fetchall()]
+
+    def finish_console_decision(self, decision_id: int, receipt: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE console_decisions SET done_at=?, receipt=? WHERE id=?", (_ts(utcnow()), receipt, decision_id))
+
+    def last_console_decision(self, proposal_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM console_decisions WHERE proposal_id=? ORDER BY id DESC LIMIT 1", (proposal_id,)).fetchone()
+        return dict(row) if row else None
 
     # ---- 控制台「问分身」对话 ----
     def add_chat_message(self, task_id: str, role: str, text: str) -> int:
@@ -1048,6 +1240,14 @@ class Store:
                  str(message.get("log_content", message.get("content", "")))[:10000], task_id, _ts(utcnow())),
             )
         return cur.lastrowid
+
+    def inbound_logged(self, message_id: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM message_log WHERE message_id=? AND direction='inbound' LIMIT 1",
+                                 (message_id,)).fetchone() is not None
+
+    def message_linked(self, message_id: str) -> bool:
+        """这条消息已经归到某个任务了。"""
+        return self.conn.execute("SELECT 1 FROM task_messages WHERE message_id=? LIMIT 1", (message_id,)).fetchone() is not None
 
     def link_message_task(self, message_id: str, task_id: str) -> None:
         with self.conn:
@@ -1282,7 +1482,7 @@ class Store:
 
     # ---- 消息入口：攒批缓冲 ----
     # 消息里除正文外还要带到处理阶段的字段：事件自带的 parent_id、图片附件
-    _BUFFER_EXTRAS = ("parent_id", "root_id", "image_key", "image_keys", "prompt_content")
+    _BUFFER_EXTRAS = ("parent_id", "root_id", "image_key", "image_keys", "file_keys", "prompt_content", "create_time", "attempts")
 
     def buffer_add(self, msg: dict[str, Any], received_at: datetime) -> None:
         extras = {k: msg[k] for k in self._BUFFER_EXTRAS if msg.get(k)}
@@ -1301,6 +1501,13 @@ class Store:
             r.update(json.loads(r.pop("payload") or "{}"))
             groups.setdefault((r["chat_id"], r["sender_id"]), []).append(r)
         return list(groups.values())
+
+    def buffer_retry(self, msg: dict[str, Any]) -> None:
+        """这条处理失败了，留着下次再试，记一次次数。"""
+        extras = {k: msg[k] for k in self._BUFFER_EXTRAS if msg.get(k)}
+        extras["attempts"] = int(msg.get("attempts") or 0) + 1
+        with self.conn:
+            self.conn.execute("UPDATE intake_buffer SET payload=? WHERE id=?", (json.dumps(extras, ensure_ascii=False), msg["id"]))
 
     def buffer_delete(self, ids: list[int]) -> None:
         with self.conn:

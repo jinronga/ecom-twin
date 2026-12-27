@@ -108,14 +108,18 @@ def test_full_listing_flow_through_agent_tools(env, tmp_path):
     tid = mapping[str(cid)]
     assert not call(server, "staging_claim_to_shop", {"detail_ids": [tid], "shop_key": SHOP})[0]
     err, res = call(server, "staging_edit_listing", {"detail_id": tid, "shop_key": SHOP, "title": GOOD_TITLE,
-                                                     "cid": "601234", "sku_prices": {"Blue;M": 12.99}})
-    assert not err and res["changed"]["sku_prices"] == {"Blue;M": 12.99}
+                                                     "cid": "601234", "sku_prices": {"Blue;M": 12.99, "Red;M": 12.99}})
+    assert not err and res["changed"]["sku_prices"] == {"Blue;M": 12.99, "Red;M": 12.99}
     err, text = call(server, "staging_edit_listing", {"detail_id": tid, "shop_key": SHOP, "title": "Best cure 100%"})
     assert err and "合规" in text
 
     target = {"detail_ids": [tid], "pricing_params": {"commission_rate": 0.08, "target_margin_rate": 0.3,
                                                       "exchange_rate": 0.14, "rounding": "0.99", "currency": "USD"},
               "skus": [{"detail_id": tid, "sku": "Blue;M", "source_price": 25, "shipping": 3.5, "other_cost": 0.5}]}
+    err, text = call(server, "submit_proposal", {"shop_key": SHOP, "action": "miaoshou.tiktok.publish",
+                                                 "target": target, "rationale": "目标毛利率 30%"})
+    assert err and "Red;M" in text                      # 采集箱里还有一个没定价的 SKU，会跟着一起上架
+    target["skus"].append({"detail_id": tid, "sku": "Red;M", "source_price": 26, "shipping": 3.5, "other_cost": 0.5})
     err, res = call(server, "submit_proposal", {"shop_key": SHOP, "action": "miaoshou.tiktok.publish",
                                                 "target": target, "rationale": "目标毛利率 30%"})
     assert not err

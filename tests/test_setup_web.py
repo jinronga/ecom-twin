@@ -1,4 +1,5 @@
 import json
+import sys
 import threading
 import time
 import tomllib
@@ -207,6 +208,10 @@ def test_service_start_uses_saved_config_and_stop_terminates_process_group(serve
         return process
     monkeypatch.setattr('ecom_twin.setup_web.subprocess.Popen', popen)
     monkeypatch.setattr('ecom_twin.setup_web.os.killpg', lambda pid, sig: signals.append((pid, sig)))
+    hosted = {'state': 'running'}
+    monkeypatch.setattr('ecom_twin.setup_web.service.status', lambda: hosted)
+    assert '常驻运行' in json.loads(request(server, '/api/service/start', {})[1])['error'] and not calls   # 不起第二个
+    hosted.clear()
     assert json.loads(request(server, '/api/service/start', {})[1])['running']
     assert json.loads(request(server, '/api/service/start', {})[1])['running']
     assert len(calls) == 1
@@ -251,3 +256,21 @@ def test_monitor_api_exposes_queue_and_pause_controls(tmp_path):
     store.set_queue_paused(True)
     assert app.monitoring()['queue']['paused']
     app.close()
+
+
+def test_page_shows_the_hosted_service_and_does_not_fight_it(server, monkeypatch):
+    monkeypatch.setattr('ecom_twin.setup_web.service.status', lambda: {'state': 'running'})
+    assert json.loads(request(server, '/api/service')[1]) == {'running': True, 'hosted': True, 'exit_code': None}
+    assert '菜单栏' in json.loads(request(server, '/api/service/stop', {'from_page': True})[1])['error']
+
+
+def test_login_opens_a_terminal_with_this_installation(server, tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr('ecom_twin.setup_web.DATA_DIR', tmp_path / 'data')
+    monkeypatch.setenv('ECOM_TWIN_RESOURCES', "/Applications/电商 分身.app/it's")
+    monkeypatch.setattr('ecom_twin.setup_web.subprocess.run', lambda cmd, **kw: opened.append(cmd))
+    assert request(server, '/api/login', {'key': 'codex'})[0] == 200
+    text = (tmp_path / 'data' / 'login.command').read_text(encoding='utf-8')
+    assert opened == [['open', str(tmp_path / 'data' / 'login.command')]]
+    assert sys.executable in text and text.count('login codex') == 1 and "'/Applications/电商 分身.app/it'" in text
+    assert request(server, '/api/login', {'key': 'x; rm -rf ~'})[0] == 400

@@ -66,6 +66,10 @@ body.readonly #cspForm .row button{display:none!important}
 .ask-msg pre{font-size:11px;overflow:auto;background:var(--button-bg);padding:6px;border-radius:6px;margin:0 0 6px}
 .ask-empty{margin:auto;text-align:center;display:flex;flex-direction:column;gap:8px;align-items:center}.ask-empty .btn{width:280px}
 .ask-draft{border:1px dashed var(--accent);border-radius:8px;padding:8px 10px;font-size:12px;align-self:stretch}
+.tw-file{border:1px solid var(--line);background:var(--raised);color:var(--text);border-radius:7px;padding:2px 8px;font-size:12px;cursor:pointer}.tw-files{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.tw-approval{border:1px solid var(--accent);border-radius:10px;padding:12px 14px;margin:10px 0;white-space:normal}.tw-approval p{margin:4px 0}.tw-approval h4{margin:10px 0 4px;font-size:12px;color:var(--muted)}
+.tw-approval dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:2px 14px}.tw-approval dt,.tw-meta{color:var(--muted)}.tw-approval dd{margin:0;text-align:right;overflow-wrap:anywhere;white-space:pre-line}.tw-approval table{margin-top:8px}
+.tw-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}.tw-actions button{border:1px solid var(--line);background:var(--button-bg);color:var(--text);border-radius:8px;padding:6px 14px;cursor:pointer}.tw-actions .tw-yes{background:var(--accent);color:var(--primary-text)}.tw-actions input{flex-basis:100%}.readonly .tw-actions{display:none}
 .ask-foot{border-top:1px solid var(--line);padding:8px 10px}#askPanel #askInput{width:100%;resize:none;min-height:0;height:58px}#askPanel #askRuntime{width:auto;flex:none}
 .board-column.drop-ok{outline:2px dashed var(--accent);outline-offset:-2px}.task-card[draggable=true]{cursor:grab}.task-card.dragging{opacity:.45}.drop-line{height:3px;border-radius:2px;background:var(--accent);margin:-4px 2px}
 .detail-chat{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto;margin-bottom:10px;white-space:normal}#detailReply{width:100%;min-height:0;height:70px;resize:vertical;margin-top:6px}
@@ -468,8 +472,10 @@ body.readonly #cspForm .row button{display:none!important}
   <div id="askServe"></div>
   <div id="askBody"></div>
   <div class="ask-foot">
+    <div class="tw-files" id="askFiles" hidden></div><input type="file" id="askPick" multiple hidden>
     <textarea id="askInput" rows="2" placeholder="给分身发消息…（回车发送，Shift+回车换行）"></textarea>
     <div class="row" style="margin:6px 0 0;gap:8px">
+      <button class="btn" id="askAdd" type="button" title="加图片或文件，也可以粘贴、拖进来">附件</button>
       <select id="askRuntime" title="用哪个底座回答（新对话可选，之后不变）"></select>
       <span class="meta" id="askState"></span><span class="spacer"></span>
       <button class="btn primary" id="askSend" type="button">发送</button>
@@ -477,6 +483,7 @@ body.readonly #cspForm .row button{display:none!important}
   </div>
 </div>
 
+<script src="/shared.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const TYPE_LABELS = { experience: "经验", calendar: "日历", fact: "事实", preference: "偏好", selection: "选品剧本", radar: "雷达规则" };
@@ -1400,14 +1407,22 @@ async function loadTasks(){
   try{const d=await api('GET','/api/tasks');tasks=d.tasks;renderTasks();$('syncStatus').replaceChildren(el('span',{class:'sync-dot'}),'已更新 · '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}));}
   catch(e){$('syncStatus').textContent='更新失败';$('taskBoard').replaceChildren(el('div',{class:'board-notice'},'任务加载失败，请检查控制台连接后重试。',el('div',{class:'row',style:'justify-content:center'},el('button',{class:'btn',onclick:loadTasks},'重新加载'))));}
 }
+// ---- 审批、附件、叫停、交出来的文件：任务详情和「问分身」共用 ----
+const quietly=()=>{};      // api() 已经弹过提示
+const approvals=(list,after)=>(list||[]).map(p=>twin.approvalCard(p,async(id,body)=>{await api('POST',`/api/proposals/${encodeURIComponent(id)}/decide`,body);toast('已提交，结果会显示在卡片上');setTimeout(after,1500);},quietly));
+const fileLinks=files=>(files||[]).length?[el('div',{class:'tw-files'},...files.map(f=>el('a',{class:'tw-file',href:'/files/'+f.id,download:f.name},'下载 '+f.name+(f.note?`（${f.note}）`:''))))]:[];
+const stopButton=(id,after)=>el('button',{class:'btn',type:'button',onclick:async()=>{const r=await api('POST',`/api/tasks/${encodeURIComponent(id)}/stop`);toast(r.note);setTimeout(after,1200);}},'停下');
+const detailDrafts=new Map();      // 每个任务自己的草稿：详情每隔几秒重画一次，换到别的任务也不会串
+function detailDraft(id){if(!detailDrafts.has(id)){const box=el('div',{class:'tw-files'});box.hidden=true;detailDrafts.set(id,{text:'',box,files:twin.attachments(box,{say:m=>toast(m,true)})});}return detailDrafts.get(id);}
 let detailTimer=null;
 async function sendDetailReply(id){
-  const text=$('detailReply').value.trim();if(!text)return;
-  const r=await api('POST',`/api/tasks/${encodeURIComponent(id)}/reply`,{text});toast(r.note,!r.note.startsWith('已交给'));
+  const draft=detailDraft(id),text=draft.text.trim();if(!text&&!draft.files.count)return;
+  const r=await api('POST',`/api/tasks/${encodeURIComponent(id)}/reply`,{text,files:await draft.files.encode()});draft.files.clear();draft.text='';toast(r.note,!r.note.startsWith('已交给'));
   await openTask(id,true);loadTasks();
 }
 async function openTask(id,refresh=false){
   const request=++detailRequest;
+  const draft=detailDraft(id);
   $('detailId').textContent=id;if(!refresh)$('taskDetail').replaceChildren(el('h2',{id:'detailTitle'},'正在读取任务…'));
   if(!$('taskDialog').open)$('taskDialog').showModal();
   try{
@@ -1418,16 +1433,22 @@ async function openTask(id,refresh=false){
     const fromFeishu=t.source!=='控制台对话';
     const convo=el('div',{class:'detail-block'},el('h3',{},'继续处理'),
       ...(d.messages.length?[el('div',{class:'detail-chat'},...d.messages.map(m=>el('div',{class:`ask-msg ${m.role}`},...(m.role==='user'?[m.text]:mdLite(m.text)))))]:[]),
-      d.busy?el('p',{class:'meta'},d.queue_state==='running'?'分身在处理…':'排队中…'):'',
+      ...fileLinks(d.files),
+      d.busy?el('p',{class:'meta'},d.queue_state==='running'?'分身在处理… ':'排队中… ',stopButton(id,()=>openTask(id,true))):'',
       d.serve_alive?'':el('p',{class:'meta',style:'color:var(--warn)'},'任务服务没在运行：补充会排队，服务启动后才处理。'),
       el('textarea',{id:'detailReply',rows:'3',placeholder:'补充要求或接着问…（回车发送，Shift+回车换行）',
-        onkeydown:e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();sendDetailReply(id);}}}),
+        onkeydown:e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();sendDetailReply(id);}},oninput:e=>{draft.text=e.target.value;}}),draft.box,
       el('div',{class:'row',style:'gap:8px'},el('span',{class:'meta'},fromFeishu?'分身的汇报会回到飞书原来的 thread；在飞书里引用回复也一样能接着处理。':'回复会显示在这里，也能在「问分身」里接着聊。'),
-        el('span',{class:'spacer'}),el('button',{class:'btn primary',type:'button',onclick:()=>sendDetailReply(id)},'发送')));
-    $('taskDetail').replaceChildren(el('h2',{id:'detailTitle'},t.title),info,...blocks,convo,el('div',{class:'detail-block'},el('h3',{},'执行步骤'),
+        el('span',{class:'spacer'}),
+        el('button',{class:'btn',type:'button',onclick:()=>{const pick=el('input',{type:'file',multiple:'',accept:twin.ACCEPT});pick.onchange=()=>draft.files.add(pick.files);pick.click();}},'附件'),
+        el('button',{class:'btn primary',type:'button',onclick:()=>sendDetailReply(id)},'发送')));
+    draft.files.listen(convo);
+    const old=$('detailReply'),typing=refresh&&document.activeElement===old,at=typing?[old.selectionStart,old.selectionEnd]:null;
+    $('taskDetail').replaceChildren(el('h2',{id:'detailTitle'},t.title),info,...approvals(d.proposals,()=>openTask(id,true)),...blocks,convo,el('div',{class:'detail-block'},el('h3',{},'执行步骤'),
       ...(steps.length?steps.map(s=>el('div',{class:'step'},el('span',{class:'tag'},s.status),'  '+s.name,el('p',{},s.summary||s.error||'暂无摘要'))):[el('p',{class:'meta'},'还没有执行步骤')])));
+    $('detailReply').value=draft.text;if(typing){$('detailReply').focus();$('detailReply').setSelectionRange(...at);}
     const chat=$('taskDetail').querySelector('.detail-chat');if(chat)chat.scrollTop=chat.scrollHeight;
-    clearTimeout(detailTimer);if(d.busy)detailTimer=setTimeout(()=>{if($('taskDialog').open&&$('detailId').textContent===id)openTask(id,true);},2500);
+    clearTimeout(detailTimer);if(d.busy||(d.proposals||[]).some(p=>p.deciding))detailTimer=setTimeout(()=>{if($('taskDialog').open&&$('detailId').textContent===id)openTask(id,true);},2500);
   }catch(e){if(request===detailRequest)$('taskDetail').replaceChildren(el('h2',{id:'detailTitle'},'无法读取任务'),el('p',{class:'meta'},'请关闭后重试。'));}
 }
 $('taskSearch').oninput=renderTasks;$('taskStatus').onchange=renderTasks;
@@ -1470,10 +1491,13 @@ api('GET','/api/whoami').then(({role})=>{
     for(const node of document.querySelectorAll('#memForm input, #memForm textarea, #memForm select, #cspForm input, #cspForm textarea'))node.readOnly=node.disabled=true;}
 }).catch(()=>{$('roleLabel').textContent='连接失败';});
 navigate('tasks');
+// 桌面小人点任务提醒时带着 #task=任务号 打开，直接进详情
+const linkedTask=new URLSearchParams(location.hash.slice(1)).get('task');if(linkedTask){history.replaceState(null,'','/');openTask(linkedTask);}
 api('GET','/api/drafts?status='+encodeURIComponent('待审核')).then(({drafts})=>setDraftCount(drafts.length)).catch(()=>{});
 
 // ---- 问分身（控制台对话）：每个对话是一个任务，由任务服务执行，回复写回对话记录 ----
 let askConv = null, askTimer = null;
+const askDrafts = new Map();
 function mdLite(text) {
   const inline = (s) => {
     const parts = s.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean);
@@ -1507,7 +1531,12 @@ function askRenderHistory(convs) {
 }
 const ASK_STARTERS = ["今天有什么要我处理的？", "帮我建一个雷达：每天早上 9 点盯美国的加热眼罩", "最近雷达出了哪些新线索？"];
 async function askShow(cid) {
-  clearTimeout(askTimer); askConv = cid || null;
+  clearTimeout(askTimer);
+  if ((cid || null) !== askConv) {      // 每个对话自己的草稿和附件，换过去不跟着走
+    askDrafts.set(askConv, { text: $("askInput").value, files: askFiles.take() });
+    const had = askDrafts.get(cid || null); $("askInput").value = had?.text || ""; askFiles.put(had?.files || []);
+  }
+  askConv = cid || null;
   $("askRuntime").disabled = !!askConv;
   if (!askConv) {
     $("askTitle").textContent = "新对话 ▾"; $("askState").textContent = "";
@@ -1522,26 +1551,31 @@ async function askShow(cid) {
   $("askRuntime").value = d.runtime;
   const drafts = d.drafts.filter((x) => x.status === "待审核");
   $("askBody").replaceChildren(...d.messages.map((m) => el("div", { class: `ask-msg ${m.role}` }, ...(m.role === "user" ? [m.text] : mdLite(m.text)))),
+    ...fileLinks(d.files), ...approvals(d.proposals, () => askShow(askConv)),
     ...drafts.map((x) => el("div", { class: "ask-draft" }, el("strong", {}, `待你确认：${x.type === "radar" ? "雷达规则" : "记忆"}《${x.name}》`),
       el("pre", { style: "margin:6px 0;max-height:160px;overflow:auto" }, x.body),
       el("div", { class: "row", style: "gap:8px;margin:0" }, el("span", { class: "spacer" }),
         el("button", { class: "btn", type: "button", onclick: async () => { await api("POST", `/api/drafts/${x.id}/reject`, { note: "在对话里驳回" }); toast("已驳回"); askShow(askConv); } }, "驳回"),
         el("button", { class: "btn primary owner-only", type: "button", onclick: async () => { await api("POST", `/api/drafts/${x.id}/approve`, {}); toast("已采纳，规则生效"); askShow(askConv); if (currentTab === "radar") loadRadar(); } }, "采纳")))));
   $("askBody").scrollTop = $("askBody").scrollHeight;
-  $("askState").textContent = d.busy ? (d.queue_state === "running" ? "分身在想…" : "排队中…") : "";
+  $("askState").replaceChildren(...(d.busy ? [d.blocker || (d.queue_state === "running" ? "分身在想… " : "排队中… "), stopButton(askConv, () => askShow(askConv))] : []));
   if (d.busy) askTimer = setTimeout(() => askShow(askConv), 2000);
 }
 async function askSend() {
   const msg = $("askInput").value.trim();
-  if (!msg) return;
+  if (!msg && !askFiles.count) return;
   $("askSend").disabled = true;
   try {
-    const r = await api("POST", "/api/chat", { conversation_id: askConv, message: msg, runtime: $("askRuntime").value });
-    $("askInput").value = "";
+    const at = askConv, r = await api("POST", "/api/chat", { conversation_id: at, message: msg, runtime: $("askRuntime").value, files: await askFiles.encode() });
+    if (askConv !== at) { askDrafts.delete(at); toast("已发到刚才那个对话"); return; }
+    $("askInput").value = ""; askFiles.clear();
     await askShow(r.conversation_id);
     askRenderHistory((await api("GET", "/api/chat")).conversations);
   } finally { $("askSend").disabled = false; }
 }
+const askFiles = twin.attachments($("askFiles"), { say: (m) => toast(m, true) });
+askFiles.listen($("askPanel")); $("askPick").accept = twin.ACCEPT; $("askAdd").onclick = () => $("askPick").click();
+$("askPick").onchange = () => { askFiles.add($("askPick").files); $("askPick").value = ""; };
 $("askBtn").onclick = askOpen;
 $("askClose").onclick = () => { $("askPanel").hidden = true; $("askBtn").hidden = false; clearTimeout(askTimer); };
 // 大小：从左边、上边、左上角拖动调整（对话框固定在右下角）；放大 / 还原；记住上次的大小

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import guard
 from .computer_use import PRE_INIT_PROBES, Proxy, _tool_error, blocked_keyword
 
 READONLY_TOOLS = ("take_screenshot", "take_snapshot", "list_pages", "select_page", "wait_for")
@@ -139,6 +140,18 @@ class ChromeGuard(Proxy):
 
     def wait_timeout_sec(self) -> float:
         return float(self.cfg.timeout_sec)
+
+    def from_upstream(self, msg: dict) -> dict | None:
+        """网页里的字是外人写的：认一遍有没有夹带指令，有就在前面加提醒。"""
+        msg = super().from_upstream(msg)
+        for part in ((msg or {}).get("result") or {}).get("content") or []:
+            if isinstance(part, dict) and part.get("type") == "text":
+                hits = guard.scan(part.get("text") or "", (guard.DESTRUCTIVE,))  # 页面上本来就有「全部删除」这类按钮
+                if hits:
+                    self.audit("suspicious_content", {"source": "浏览器页面",
+                                                      "hits": [{"kind": h.kind, "excerpt": h.excerpt} for h in hits]})
+                    part["text"] = guard.warn(part["text"], hits)
+        return msg
 
     def from_client(self, msg: dict) -> dict | None:
         method, msg_id = msg.get("method"), msg.get("id")

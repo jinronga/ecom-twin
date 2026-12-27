@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>电商分身</title>
+<style>
+/* --fw / --fh / --ph 和 pet.py 的 FIGURE_W、FIGURE_H、PANEL_H 一致 */
+:root{--fw:150px;--fh:180px;--pw:340px;--ph:420px;--ink:#2f2a26;--muted:#8a8178;--line:#e9e1d6;--paper:#fffdf9;--accent:#3f72b5;--soft:#e8f0fa}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:14px/1.55 -apple-system,"PingFang SC",sans-serif;color:var(--ink);user-select:none;-webkit-user-select:none;cursor:default}
+[hidden]{display:none!important}
+
+/* 小人。#pet 是它站的位置，由窗口那边算好传过来 */
+#pet{position:absolute;left:0;top:0;width:var(--fw);height:var(--fh);visibility:hidden}
+#pet.placed{visibility:visible}
+#figure{position:absolute;inset:0;cursor:grab}
+#figure.held{cursor:grabbing}
+#body{width:100%;height:100%;transform-origin:50% 100%;animation:breathe 3.6s ease-in-out infinite}
+#body svg,#body img{display:block;width:100%;height:100%;object-fit:contain;object-position:50% 100%;pointer-events:none}
+#figure.held #body{animation:sway .5s ease-in-out infinite alternate}
+#figure.hop #body{animation:hop .5s cubic-bezier(.3,.7,.4,1)}
+@keyframes breathe{50%{transform:scale(1.012,.985)}}
+@keyframes sway{from{transform:rotate(-4deg)}to{transform:rotate(4deg)}}
+@keyframes hop{0%{transform:scale(1.05,.92)}40%{transform:translateY(-16px) scale(.97,1.04)}80%{transform:scale(1.03,.96)}}
+.m,.arm,.prop{display:none}
+[data-mood="idle"] .m-smile,[data-mood="think"] .m-flat,[data-mood="happy"] .m-open,[data-mood="alert"] .m-oh,[data-mood="sad"] .m-sad{display:block}
+[data-mood="idle"] .arm-box,[data-mood="sad"] .arm-box,[data-mood="think"] .arm-think,[data-mood="happy"] .arm-up,[data-mood="alert"] .arm-up{display:block}
+[data-mood="alert"] .prop-bang{display:block}
+[data-mood="think"] .prop-dots{display:block}
+.prop-dots circle{animation:dot 1.2s infinite}.prop-dots circle:nth-child(2){animation-delay:.2s}.prop-dots circle:nth-child(3){animation-delay:.4s}
+@keyframes dot{0%,60%,100%{opacity:.25}30%{opacity:1}}
+.talk .m{display:none!important}.talk .m-open{display:block!important}
+#figure.listening::before{content:"";position:absolute;left:50%;top:44%;width:128px;height:128px;margin:-64px;border-radius:50%;border:3px solid var(--accent);animation:ring 1.2s ease-out infinite}
+@keyframes ring{from{transform:scale(.8);opacity:.9}to{transform:scale(1.25);opacity:.1}}
+.eye-shut{display:none}
+.blink .eye-open,[data-mood="happy"] .eye-open{display:none}
+.blink .eye-shut,[data-mood="happy"] .eye-shut{display:block}
+[data-mood="think"] .pupils{transform:translate(1.5px,-2.5px)}
+#badge{position:absolute;left:8px;top:4px;min-width:22px;height:22px;padding:0 6px;border-radius:11px;background:var(--accent);color:#fff;font-size:12px;font-weight:600;line-height:22px;text-align:center;box-shadow:0 1px 4px #0003}
+
+/* 气泡和对话框：默认在小人上方，上面放不下就从头顶往下排 */
+#stack{position:absolute;width:var(--pw);max-height:calc(var(--ph) - 8px);display:flex;flex-direction:column;gap:8px;bottom:calc(100% + 8px)}
+.left #stack{right:0}
+.right #stack{left:0}
+.below #stack{bottom:auto;top:0;max-height:min(calc(var(--ph) - 8px),calc(100vh - var(--top,0px) - 8px))}
+.below.left #stack{right:100%}
+.below.right #stack{left:100%}
+.card{background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:0 6px 22px #4a362424}
+#bubble{align-self:flex-end;max-width:280px;padding:10px 34px 10px 14px;position:relative;cursor:pointer;animation:pop .22s ease-out}
+.right #bubble{align-self:flex-start}
+#bubble b{display:block;font-weight:600;overflow-wrap:anywhere}
+#bubble span{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.x{border:0;background:none;color:var(--muted);font-size:16px;line-height:1;padding:6px;cursor:pointer}
+#bubble .x{position:absolute;right:6px;top:6px}
+@keyframes pop{from{transform:translateY(8px) scale(.96)}}  /* 不做淡入：窗口被遮住时动画会停在第一帧，透明就等于没弹出来 */
+
+#chat{display:flex;flex-direction:column;height:380px;min-height:0;overflow:hidden;animation:pop .2s ease-out}
+#chat header{display:flex;align-items:center;gap:4px;padding:8px 8px 8px 14px;border-bottom:1px solid var(--line)}
+#title{flex:1;min-width:0;border:0;background:none;padding:4px 0;font:inherit;font-weight:600;color:var(--ink);text-align:left;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#chat header button:not(.x):not(#title){flex:none;border:0;background:none;color:var(--accent);font:inherit;font-size:13px;cursor:pointer;padding:4px 6px}
+#log{flex:1;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:8px;user-select:text;-webkit-user-select:text}
+.msg{max-width:88%;padding:8px 11px;border-radius:12px;background:#f5efe7;align-self:flex-start;overflow-wrap:anywhere;white-space:pre-wrap}
+.msg.user{align-self:flex-end;background:var(--accent);color:#fff}
+.hint{color:var(--muted);font-size:13px}
+.warn{background:#fff4d8;color:#75590f;font-size:13px;padding:8px 14px}
+.stop{border:0;background:none;color:var(--accent);font:inherit;padding:0 4px;cursor:pointer;text-decoration:underline}
+.link{border:1px solid var(--line);background:var(--soft);border-radius:10px;padding:7px 11px;font:inherit;font-size:13px;color:var(--ink);text-align:left;cursor:pointer}
+#threads{flex:1;overflow:auto;padding:6px}
+#threads h3{margin:8px 8px 2px;font-size:12px;font-weight:500;color:var(--muted)}
+.row{display:flex;gap:8px;align-items:center;width:100%;border:0;background:none;border-radius:9px;padding:7px 8px;font:inherit;color:var(--ink);text-align:left;cursor:pointer}
+.row:hover,.row.now{background:var(--soft)}
+.row span:first-child{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row span:last-child{flex:none;font-size:12px;color:var(--muted)}
+.row.todo span:last-child{color:var(--accent);font-weight:600}
+#pill{align-self:flex-end;max-width:280px;padding:7px 13px;font-size:13px}
+.right #pill{align-self:flex-start}
+#chat form{display:flex;flex-wrap:wrap;gap:8px;padding:10px;border-top:1px solid var(--line)}
+#shots{flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px}
+.tw-file{max-width:100%;border:1px solid var(--line);background:var(--soft);border-radius:8px;padding:3px 8px;font:inherit;font-size:12px;color:var(--ink);cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#add{width:32px;border:1px solid var(--line);border-radius:10px;background:none;color:var(--muted);font-size:18px;line-height:1;cursor:pointer}
+#chat.drop{outline:2px dashed var(--accent);outline-offset:-4px}
+.tw-approval{border:1px solid var(--accent);border-radius:12px;padding:10px 12px;font-size:13px}
+.tw-approval p{margin:3px 0;overflow-wrap:anywhere}.tw-approval h4{margin:8px 0 2px;font-size:12px;color:var(--muted);font-weight:500}
+.tw-approval dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:1px 10px}.tw-approval dt{color:var(--muted)}.tw-approval dd{margin:0;text-align:right;overflow-wrap:anywhere;white-space:pre-line}
+.tw-approval table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}.tw-approval th{color:var(--muted);font-weight:500;text-align:left}.tw-approval td,.tw-approval th{padding:2px 4px 2px 0}.tw-approval td:not(:first-child),.tw-approval th{white-space:nowrap}
+.tw-meta{color:var(--muted)}
+.tw-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center}
+.tw-actions button{border:1px solid var(--line);border-radius:9px;padding:6px 12px;font:inherit;background:#fff;color:var(--ink);cursor:pointer}
+.tw-actions .tw-yes{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}.tw-actions button:disabled{opacity:.5}
+.tw-actions input{flex-basis:100%;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font:inherit}
+#words{flex:1;min-width:0;resize:none;height:38px;border:1px solid var(--line);border-radius:10px;padding:8px 10px;font:inherit;line-height:1.4;background:#fff;color:var(--ink);outline:none;user-select:text;-webkit-user-select:text}
+#words:focus{border-color:var(--accent)}
+#send{border:0;border-radius:10px;background:var(--accent);color:#fff;font:inherit;font-weight:600;padding:0 14px;cursor:pointer}
+#send:disabled{opacity:.45;cursor:default}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important}}
+</style>
+</head>
+<body>
+<div id="pet" class="left">
+<div id="stack">
+  <section id="chat" class="card" hidden aria-label="问分身">
+    <header><button type="button" id="title" aria-expanded="false" title="换一个任务或对话">问分身 ▾</button><button type="button" id="fresh">新对话</button><button type="button" id="board">控制台</button><button type="button" class="x" id="closeChat" aria-label="收起对话">×</button></header>
+    <div class="warn" id="asleep" hidden>任务服务没在运行，消息会先排队。运行 ecom-twin serve 后分身才会回复。</div>
+    <div id="threads" hidden></div>
+    <div id="log" aria-live="polite"></div>
+    <form id="form"><div id="shots" hidden></div><button type="button" id="add" title="发图片或文件，也可以粘贴、拖进来" aria-label="加附件">+</button><input type="file" id="pick" multiple hidden><textarea id="words" placeholder="打字，或按住小人说话" aria-label="要说的话"></textarea><button id="send">发送</button></form>
+  </section>
+  <div id="pill" class="card" hidden role="status"></div>
+  <div id="bubble" class="card" hidden role="status"><b id="newsTitle"></b><span id="newsNote"></span><button type="button" class="x" id="closeNews" aria-label="知道了">×</button></div>
+</div>
+<div id="figure" data-mood="idle" role="button" aria-label="电商分身，点一下打字，按住说话">
+  <div id="body">
+    <!-- 自带形象：头戴护目镜、围黄围巾的买手，背着包，抱着地球仪。原创绘制；换过形象时会被 /pet-figure 的图片替掉 -->
+    <svg viewBox="0 0 150 180" xmlns="http://www.w3.org/2000/svg" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="75" cy="174" rx="36" ry="5" fill="#000" opacity=".13"/>
+      <g stroke="#3b2f3a" stroke-width="2.400"><path d="M41 112q-8 0-8 10v22q0 8 9 8h66q9 0 9-8v-22q0-10-8-10z" fill="#b5613c"/></g>
+      <g stroke="#3b2f3a" stroke-width="2.400"><path d="M59 150h13v17H59zM78 150h13v17H78z" fill="#7a6a58"/><path d="M57 166h15v7H54q-1-5 3-7zM93 166H78v7h18q1-5-3-7z" fill="#4a3a35"/><path d="M52 109q23-10 46 0l4 42q-27 8-54 0z" fill="#4f82c2"/><path d="M75 112v40" stroke-width="1.800"/><path d="M52 106q23 13 46 0l1 9q-24 12-48 0z" fill="#f4c443"/><path d="M86 114l9 3-2 17-10-2z" fill="#f4c443"/></g>
+      <g stroke="#3b2f3a" stroke-width="2.400"><path d="M33 64q0-36 42-36t42 36q0 44-42 44T33 64z" fill="#ffdcbf"/><path d="M32 70q-7-14 0-27-5-1-8 1 3-13 17-17-1-5-6-7 16-4 26 1 1-7-2-11 14 2 20 10 6-4 13-4-3 4-3 8 20 1 27 20-4-1-7 1 9 12 9 25-6-4-8-14-10-1-17-9-1 6-5 8-8-3-12-9-4 9-17 10-1-4 0-8-13 8-18 9-6 5-9 13z" fill="#8a5230"/></g>
+      <g class="eye-open"><ellipse cx="58" cy="76" rx="6.800" ry="8.800" fill="#3d2a1e"/><ellipse cx="92" cy="76" rx="6.800" ry="8.800" fill="#3d2a1e"/>
+        <g class="pupils"><circle cx="60.500" cy="72.500" r="2.800" fill="#fff"/><circle cx="94.500" cy="72.500" r="2.800" fill="#fff"/><circle cx="56" cy="80" r="1.400" fill="#fff" opacity=".8"/><circle cx="90" cy="80" r="1.400" fill="#fff" opacity=".8"/></g></g>
+      <path class="eye-shut" d="M51 78q7-7 14 0M85 78q7-7 14 0" fill="none" stroke="#3d2a1e" stroke-width="3"/>
+      <ellipse cx="47" cy="89" rx="6" ry="3.500" fill="#ff9f86" opacity=".6"/><ellipse cx="103" cy="89" rx="6" ry="3.500" fill="#ff9f86" opacity=".6"/>
+
+      <g fill="none" stroke="#3c2a22" stroke-width="2.400">
+        <path class="m m-smile" d="M69 91q6 6 12 0"/><path class="m m-flat" d="M71 93h8"/><path class="m m-sad" d="M69 96q6-6 12 0"/>
+        <path class="m m-open" d="M67 89h16q-1 11-8 11t-8-11z" fill="#c4473d"/><ellipse class="m m-oh" cx="75" cy="94" rx="4.200" ry="5" fill="#c4473d"/>
+      </g>
+      <g stroke="#3b2f3a" stroke-width="2.400"><path d="M32 50q43-16 86 0" fill="none" stroke="#4a3a35" stroke-width="6"/><g stroke-width="2.200"><rect x="47" y="34" width="26" height="17" rx="8" fill="#a9dcec"/><rect x="77" y="34" width="26" height="17" rx="8" fill="#a9dcec"/><path d="M73 42h4" /><path d="M53 39l6-1M83 39l6-1" stroke="#fff" stroke-width="2.600"/></g></g>
+      <g stroke="#3b2f3a" stroke-width="2.400">
+        <g class="arm arm-box"><circle cx="75" cy="131" r="18" fill="#7cc4e8"/><path d="M62 122q7-8 14-5 2 6-4 8-1 7-6 6-4-3-4-9zM80 128q8-4 11 3-1 9-8 12-5-6-3-15z" fill="#7dbb6a" stroke-width="1.400"/><path d="M52 113q-13 13-5 25 5 5 10 1M98 113q13 13 5 25-5 5-10 1" fill="#4f82c2"/><circle cx="56" cy="137" r="5.500" fill="#ffdcbf"/><circle cx="94" cy="137" r="5.500" fill="#ffdcbf"/></g>
+        <g class="arm arm-think"><path d="M52 113q-13 13-5 27l8-1" fill="#4f82c2"/><circle cx="52" cy="141" r="5.500" fill="#ffdcbf"/><path d="M98 113q15 9 7 19-10 2-18-13" fill="#4f82c2"/><circle cx="87" cy="111" r="5.500" fill="#ffdcbf"/></g>
+        <g class="arm arm-up"><path d="M52 113q-20 2-27-11l7-5q8 8 20 8" fill="#4f82c2"/><circle cx="26" cy="96" r="5.500" fill="#ffdcbf"/><path d="M98 113q20 2 27-11l-7-5q-8 8-20 8" fill="#4f82c2"/><circle cx="124" cy="96" r="5.500" fill="#ffdcbf"/></g>
+      </g>
+      <g class="prop prop-bang" fill="#3f72b5" stroke="#fff" stroke-width="1.200"><rect x="129" y="20" width="7" height="20" rx="3.500"/><circle cx="132.500" cy="47" r="4"/></g>
+      <g class="prop prop-dots" fill="#3f72b5"><circle cx="124" cy="32" r="3.200"/><circle cx="133" cy="26" r="3.900"/><circle cx="143" cy="19" r="4.600"/></g>
+    </svg>
+  </div>
+  <div id="badge" hidden></div>
+</div>
+</div>
+<script src="/shared.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const native = (message) => window.webkit?.messageHandlers?.pet?.postMessage(message);
+const figure = $("figure"), calm = matchMedia("(prefers-reduced-motion: reduce)");
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body && JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `请求失败（${r.status}）`);
+  return data;
+}
+
+/* ── 告诉窗口哪些地方要接鼠标，其余的点击漏给下面的程序 ── */
+let sent = "";
+function report() {
+  const rects = [figure, $("chat"), $("bubble"), $("pill")].filter((n) => !n.hidden).map((n) => n.getBoundingClientRect())
+    .map((b) => [b.left, b.top, b.width, b.height].map(Math.round));
+  if (JSON.stringify(rects) !== sent) { sent = JSON.stringify(rects); native({ t: "rects", rects }); }
+}
+setInterval(report, 250);
+new ResizeObserver(report).observe($("stack"));
+window.petPlace = ({ left, top, side, below }) => {
+  $("pet").className = `placed ${side}${below ? " below" : ""}`;
+  $("pet").style.transform = `translate(${left}px,${top}px)`; $("pet").style.setProperty("--top", `${top}px`);
+  report();
+};
+
+/* ── 神情 ── */
+let passing = null, base = "idle";       // base 是平时的样子，passing 是一会儿就过去的
+const show = () => { figure.dataset.mood = passing || base; };
+let passTimer = 0;
+function mood(name, ms = 4000) { passing = name; show(); clearTimeout(passTimer); passTimer = setTimeout(() => { passing = null; show(); }, ms); }
+function hop() { figure.classList.remove("hop"); void figure.offsetWidth; figure.classList.add("hop"); }
+$("body").addEventListener("animationend", () => figure.classList.remove("hop"));
+(function blink() { setTimeout(() => { if (!calm.matches) { figure.classList.add("blink"); setTimeout(() => figure.classList.remove("blink"), 130); } blink(); }, 2200 + Math.random() * 3600); })();
+const own = new Image();
+own.alt = ""; own.draggable = false;
+own.onload = () => $("body").replaceChildren(own);      // 没换过形象就是 404，留着自带的
+own.src = "/pet-figure";
+
+/* ── 点、拖、右键 ── */
+const HOLD = 350;      // 按住不动这么久算要说话；先动了就是拖
+let press = null;
+figure.addEventListener("pointerdown", (e) => { if (e.button) return; press = { x: e.screenX, y: e.screenY, far: false, hold: setTimeout(listen, HOLD) }; figure.setPointerCapture(e.pointerId); });
+figure.addEventListener("pointermove", (e) => {
+  if (!press || press.voice) return;
+  const dx = e.screenX - press.x, dy = e.screenY - press.y;
+  if (!press.far && Math.hypot(dx, dy) < 4) return;
+  clearTimeout(press.hold); Object.assign(press, { far: true, x: e.screenX, y: e.screenY });
+  figure.classList.add("held"); native({ t: "move", dx, dy });
+});
+function release(click) {
+  if (!press) return;
+  const { far, voice, hold } = press; press = null; clearTimeout(hold); figure.classList.remove("held");
+  if (voice) return click ? heard() : hush();
+  if (far) native({ t: "drop" }); else if (click && !quiet()) { hop(); $("chat").hidden ? openChat() : closeChat(); }
+}
+figure.addEventListener("pointerup", () => release(true));
+figure.addEventListener("pointercancel", () => release(false));
+document.addEventListener("contextmenu", (e) => { e.preventDefault(); if (figure.contains(e.target)) native({ t: "menu" }); });
+
+/* ── 任务动静：和上一次比，状态变了才说 ── */
+const SAYS = {
+  "待审批": ["等你审批", "alert"], "等待回复": ["在等你回话", "alert"], "失败": ["没跑成", "sad"],
+  "待复盘": ["执行完了，待复盘", "happy"], "已关闭": ["处理完了", "happy"], "回复": ["回你了", "happy"],
+};
+const NEEDS_YOU = ["待审批", "等待回复"];
+let known = null, queue = [], showing = null, bubbleTimer = 0;
+function next() {
+  clearTimeout(bubbleTimer);
+  showing = queue.shift() || null;
+  $("bubble").hidden = !showing;
+  if (showing) {
+    const [says, face] = SAYS[showing.status];
+    $("newsTitle").textContent = `「${showing.title}」${says}`;
+    $("newsNote").textContent = showing.note || "点开看看"; mood(face, 6000); hop();
+    if (!NEEDS_YOU.includes(showing.status)) bubbleTimer = setTimeout(next, 12000);      // 等你处理的不自动消失
+  }
+  report();
+}
+async function look() {
+  try {
+    const d = await api("GET", "/api/pet"), now = new Map(d.tasks.map((t) => [t.id, t.status]));
+    if (known) {
+      const still = (t) => t.status === "回复" || now.get(t.id) === t.status;
+      queue = queue.filter(still);
+      queue.push(...d.tasks.filter((t) => SAYS[t.status] && known.get(t.id) !== t.status && !(t.id === current?.id && !$("chat").hidden)));
+      if (showing && !still(showing)) showing = null;      // 已经处理掉了，别再挂着
+      if (!showing) next();
+    }
+    known = now;
+    await checkAway();
+    const waiting = d.tasks.filter((t) => NEEDS_YOU.includes(t.status)).length;
+    $("badge").hidden = !waiting; $("badge").textContent = waiting; $("badge").title = `${waiting} 件等你处理`;
+    base = d.busy || thinking ? "think" : "idle"; show();
+    $("asleep").hidden = d.serve_alive;
+  } catch { base = "sad"; show(); }
+  setTimeout(look, 5000);
+}
+$("bubble").onclick = (e) => { if (!showing) return; const t = showing; next(); if (!e.target.closest(".x")) openThread(t.id, Boolean(t.chat), t.title); };
+
+/* ── 对话：可以是「问分身」的对话，也可以是任意一个任务，和控制台里是同一份记录 ── */
+let current = null;                 // { id, chat, title }；null 是还没开口的新对话
+let seen = null;                    // 当前这条上次看到的回复，变了就是回了新的
+let thinking = false, chatTimer = 0, aloud = false;      // aloud：刚才是用嘴问的，回复也念出来
+const away = new Map();             // 换走时还没等到回复的对话，回了要说一声；任务有状态变化，走上面的动静，不重复说
+const make = (cls, text, tag = "div") => Object.assign(document.createElement(tag), { className: cls, textContent: text });
+const button = (cls, text, onclick) => Object.assign(make(cls, text, "button"), { type: "button", onclick });
+const plain = (text) => text.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^#+\s*/gm, "");
+
+/** 两种来源整理成一个样子。飞书来的任务，分身的汇报不进对话记录，最新结果在 conclusion 里。 */
+async function load({ id, chat }) {
+  const d = await api("GET", `/api/${chat ? "chat" : "tasks"}/${encodeURIComponent(id)}`);
+  const replies = d.messages.filter((m) => m.role !== "user");
+  if (chat) return { ...d, info: "", reply: replies.at(-1)?.text || "", mark: String(replies.length), drafts: d.drafts.filter((x) => x.status === "待审核").length };
+  const t = d.task, held = d.queue_state === "queued" && t.blocker, busy = d.busy || ["进行中", "执行中"].includes(t.status), result = busy ? "" : t.conclusion || "";
+  return { title: t.title, status: t.status, busy, queue_state: d.queue_state, drafts: 0, files: d.files, proposals: d.proposals, blocker: held ? t.blocker : "", messages: [...d.messages, ...(result && result !== replies.at(-1)?.text ? [{ role: "assistant", text: result }] : [])],
+    info: [t.status, held ? "" : t.blocker].filter(Boolean).join(" · "), reply: result, mark: `${replies.length}|${busy ? "忙" : t.updated_at}` };
+}
+function draw(d) {
+  const log = $("log"), low = log.scrollHeight - log.scrollTop - log.clientHeight < 40, rows = [];
+  if (!d) {
+    rows.push(make("hint", "我能查任务和线索、建雷达规则、起草内容。点上面的标题可以换任务，按住我可以直接说。"));
+    for (const text of ["今天有什么要我处理的？", "最近雷达出了哪些新线索？"]) rows.push(button("link", text, () => say(text)));
+  } else {
+    if (d.info) rows.push(make("hint", d.info));
+    rows.push(...d.messages.map((m) => make(`msg ${m.role === "user" ? "user" : ""}`, m.role === "user" ? m.text : plain(m.text))));
+    rows.push(...(d.files || []).map((f) => button("link", `打开文件：${f.name}${f.note ? `（${f.note}）` : ""}`, () => native({ t: "file", id: String(f.id) }))));
+    // 正在选拒绝原因的那张不重画，不然刚点开的选项和写了一半的话会没了
+    const held = log.querySelector(".tw-approval:has(input)");
+    rows.push(...(d.proposals || []).map((p) => (held?.dataset.id === p.id && !p.deciding ? held : card(p))));
+    if (d.busy) {
+      const line = make("hint", d.blocker || (d.queue_state === "queued" ? "排队中… " : "分身在想… "));
+      line.append(" ", Object.assign(button("stop", "停下", stop), { title: "让它先别做了" })); rows.push(line);
+    }
+    if (d.drafts) rows.push(button("link", "有草稿等你确认，去控制台看", () => native({ t: "open" })));
+  }
+  log.replaceChildren(...rows);
+  if (low || !d) log.scrollTop = log.scrollHeight;
+}
+const card = (p) => { const c = twin.approvalCard(p, decide, (m) => pill(m, 6000)); c.dataset.id = p.id; return c; };
+async function decide(id, body) { await api("POST", `/api/proposals/${encodeURIComponent(id)}/decide`, body); await refresh(); clearTimeout(chatTimer); chatTimer = setTimeout(refresh, 1500); }
+async function stop() { try { const r = await api("POST", `/api/tasks/${encodeURIComponent(current.id)}/stop`); pill(r.note, 5000); setTimeout(refresh, 1200); } catch (e) { pill(e.message, 5000); } }
+const heading = () => { $("title").textContent = `${current?.title || "新对话"} ▾`; };
+async function refresh() {
+  clearTimeout(chatTimer);
+  const at = current;
+  if (!at) { thinking = false; heading(); draw(null); return; }
+  try {
+    const d = await load(at);
+    if (at !== current) return;
+    at.title = d.title; heading(); draw(d);
+    const fresh = seen !== null && d.mark !== seen && !d.busy && d.reply;
+    if (!d.busy || seen === null) seen = d.mark;
+    if (fresh) { mood("happy"); if ($("chat").hidden) openChat(); if (aloud) speak(d.reply); aloud = false; }      // 收起来等的，回了就再打开
+    thinking = d.busy; base = thinking ? "think" : "idle"; show();
+  } catch (e) { if (at === current) $("log").append(make("hint", e.message)); }
+  if (at === current && !thinking && $("log").querySelector(".tw-approval")) chatTimer = setTimeout(refresh, 4000);      // 可能在飞书那边批掉了
+  if (thinking && at === current) chatTimer = setTimeout(refresh, 2000);
+}
+/** fromBox：发的是输入框里的字。用嘴说的不动输入框里没发的草稿。 */
+async function say(text, fromBox = false) {
+  // 发出去的那一刻就定好归哪个任务，之后换到别处也不会跟过去
+  const at = current, sending = shots.take();
+  if (fromBox) $("words").value = "";
+  $("send").disabled = true;
+  try {
+    const files = await shots.encode(sending);
+    let r, next = at;
+    if (at && !at.chat) r = await api("POST", `/api/tasks/${encodeURIComponent(at.id)}/reply`, { text, files });
+    else { r = await api("POST", "/api/chat", { conversation_id: at?.id, message: text, files }); next = at || { id: r.conversation_id, chat: true, title: text || "看一下附件" }; }
+    if (at === current) { if (!at) { current = next; seen = "0"; } await refresh(); $("log").scrollTop = $("log").scrollHeight; }
+    else if (next.chat) away.set(next.id, { ...next, mark: null });
+  } catch (e) { aloud = false; giveBack(at, text, sending); if (at === current) $("log").append(make("hint", e.message)); else pill(e.message, 6000); $("log").scrollTop = $("log").scrollHeight; }
+  $("send").disabled = false;
+}
+/* 没发出去的字和附件跟着任务走：换到别的任务看不到，换回来还在。 */
+const drafts = new Map(), slot = (t) => t?.id || "new";
+function stash() { const text = $("words").value, files = shots.take(); if (text || files.length) drafts.set(slot(current), { text, files }); else drafts.delete(slot(current)); }
+function unstash() { const had = drafts.get(slot(current)); drafts.delete(slot(current)); $("words").value = had?.text || ""; shots.put(had?.files || []); }
+/** 没发成：还给原来那个任务，和它后来新写的拼在一起。 */
+function giveBack(at, text, files) {
+  const here = slot(at) === slot(current); if (here) stash();
+  const had = drafts.get(slot(at)) || { text: "", files: [] };
+  drafts.set(slot(at), { text: [text, had.text].filter(Boolean).join("\n"), files: [...files, ...had.files] }); if (here) unstash();
+}
+/** 换到别的对话或任务。原来那条还在跑就记着，回了冒泡告诉他。 */
+function switchTo(next) {
+  if (current?.chat && thinking && current.id !== next?.id) away.set(current.id, { ...current, mark: seen });
+  if (next) away.delete(next.id);
+  quiet(); aloud = false; thinking = false; seen = null; stash(); current = next; unstash();
+  $("threads").hidden = true; $("log").hidden = false; $("title").setAttribute("aria-expanded", "false"); $("log").replaceChildren();
+  return refresh();
+}
+function openThread(id, chat, title) { openChat(); return switchTo({ id, chat, title }); }
+async function checkAway() {
+  for (const [id, was] of away) {
+    const d = await load(was).catch(() => null);
+    if (!d || d.busy || !away.has(id)) continue;
+    away.delete(id);
+    if (d.mark !== was.mark && d.reply) queue.push({ id, chat: was.chat, title: d.title, status: "回复", note: script(d.reply) });
+  }
+}
+let tasks = [], talks = [];
+async function loadThreads() {
+  const [a, b] = await Promise.all([api("GET", "/api/pet"), api("GET", "/api/chat")]);
+  const first = (t) => (NEEDS_YOU.includes(t.status) ? 0 : ["进行中", "执行中", "排队中"].includes(t.status) ? 1 : 2);
+  tasks = a.tasks.map((t) => ({ ...t, chat: false })).sort((x, y) => first(x) - first(y));
+  talks = b.conversations.map((t) => ({ ...t, chat: true }));
+}
+async function toggleThreads() {
+  const open = $("threads").hidden;
+  if (open) {
+    try { await loadThreads(); } catch (e) { $("log").append(make("hint", e.message)); return; }
+    const row = (t) => {
+      const node = button(`row ${NEEDS_YOU.includes(t.status) && !t.chat ? "todo" : ""} ${t.id === current?.id ? "now" : ""}`, "", () => { switchTo({ id: t.id, chat: t.chat, title: t.title }); $("words").focus(); });
+      node.append(make("", t.title, "span"), make("", t.chat ? "" : t.status, "span")); return node;
+    };
+    const group = (name, list, none) => [make("", name, "h3"), ...(list.length ? list.map(row) : [make("hint", none)])];
+    $("threads").replaceChildren(...group("任务（近 7 天）", tasks, "没有任务"), ...group("对话", talks, "还没有对话"));
+  }
+  $("threads").hidden = !open; $("log").hidden = open; $("title").setAttribute("aria-expanded", String(open));
+}
+$("title").onclick = toggleThreads;
+
+/* ── 按住说话：录音和听写在窗口那边做，这里只管样子和结果；用嘴问的，回复也念出来 ── */
+let hearing = false, pillTimer = 0;
+function pill(text, ms = 0, action = null) {
+  clearTimeout(pillTimer); $("pill").hidden = !text; $("pill").textContent = text; $("pill").style.cursor = action ? "pointer" : ""; $("pill").onclick = action;
+  if (ms) pillTimer = setTimeout(() => pill(""), ms);
+  report();
+}
+function listen() { if (!press || press.far) return; press.voice = true; quiet(); hearing = true; native({ t: "focus" }); native({ t: "listen" }); }
+function heard() { figure.classList.remove("listening"); if (hearing) { pill("听一下说的是什么…"); native({ t: "finish" }); } }
+function hush() { hearing = false; figure.classList.remove("listening"); pill(""); native({ t: "cancel" }); }
+const download = () => native({ t: "download" });
+window.petVoice = ({ state, text, percent }) => {
+  if (state === "downloading") return pill(`正在下载语音模型 ${percent}%`);
+  if (state === "ready") return pill("语音准备好了，按住我说话", 6000);
+  if (state === "need-model") { hearing = false; return pill("第一次用语音要下载模型，约 160 MB。点这里开始", 15000, download); }
+  if (state === "missing") { hearing = false; return pill("没装语音组件，先打字。安装方法见接入指南", 8000); }
+  if (state === "error") { hearing = false; figure.classList.remove("listening"); return pill(text, 7000); }
+  if (!hearing) return;      // 中途取消了，晚到的结果不要
+  if (state === "listening") { if (press?.voice) { figure.classList.add("listening"); pill("在听，松开就发，按 Esc 取消"); } return; }
+  hearing = false; pill(""); void spoken(text);
+};
+/** 「换到保温杯那个任务」「开个新对话」当场就办；对不上唯一一个的，当普通的话发出去。 */
+async function spoken(text) {
+  const words = text.replace(/[，。！？、,.!?\s]/g, "");
+  openChat();
+  if (/^(开个?|来个?|换个?)?新(的)?(对话|任务)$/.test(words)) return switchTo(null);
+  if (/^换(一?个|一下)?(任务|对话)$/.test(words)) { if ($("threads").hidden) await toggleThreads(); return; }
+  const want = words.match(/^(?:换|切|切换|回|跳)[到回](.+?)(?:的)?(?:那个|这个)?(?:任务|对话)?$/)?.[1]?.toLowerCase();
+  if (want) {
+    await loadThreads().catch(() => {});
+    const found = [...tasks, ...talks].filter((t) => t.title.replace(/[，。！？、,.!?\s]/g, "").toLowerCase().includes(want));
+    if (found.length === 1) { pill(`换到「${found[0].title}」了`, 4000); return switchTo({ id: found[0].id, chat: found[0].chat, title: found[0].title }); }
+  }
+  if (!$("threads").hidden) await toggleThreads();
+  aloud = true; await say(text);
+}
+let flap = 0;
+/** 念出来的只要结论：召回留痕、网址不念，太长的念前面几句，剩下的看字。 */
+function script(text) {
+  const body = plain(text).split("\n").filter((line) => line.trim() && !/^\s*(召回：|\|)/.test(line)).join("\n").replace(/https?:\/\/\S+/g, "链接");
+  if (body.length <= 200) return body;
+  const cut = Math.max(...["。", "！", "？", "\n"].map((stop) => body.lastIndexOf(stop, 200)));
+  return `${body.slice(0, cut > 40 ? cut + 1 : 200)}\n后面的看字吧。`;
+}
+function speak(text) {
+  const words = new SpeechSynthesisUtterance(script(text));
+  const voices = speechSynthesis.getVoices().filter((v) => /^zh[-_]CN/.test(v.lang));
+  words.lang = "zh-CN"; words.voice = voices.find((v) => /ting-?ting|婷婷/i.test(v.name)) || voices[0] || null;
+  words.onstart = () => { clearInterval(flap); flap = setInterval(() => figure.classList.toggle("talk"), 140); };
+  words.onend = words.onerror = () => { clearInterval(flap); figure.classList.remove("talk"); };
+  speechSynthesis.cancel(); speechSynthesis.speak(words);
+}
+/** 正在念就停下，返回刚才是不是在念。 */
+function quiet() { const was = speechSynthesis.speaking; speechSynthesis.cancel(); clearInterval(flap); figure.classList.remove("talk"); return was; }
+speechSynthesis.getVoices();      // 头一次取是空的，先叫它去备着
+
+function openChat() { $("chat").hidden = false; report(); native({ t: "focus" }); $("words").focus(); if (!current) { heading(); draw(null); } }
+function closeChat() { $("chat").hidden = true; report(); }
+$("form").onsubmit = (e) => { e.preventDefault(); const text = $("words").value.trim(); if ((text || shots.count) && !$("send").disabled) { aloud = false; say(text, true); } };
+const shots = twin.attachments($("shots"), { say: (m) => pill(m, 6000), onchange: () => { if (shots?.count) openChat(); report(); } });
+shots.listen($("chat")); shots.listen(figure);
+$("pick").accept = twin.ACCEPT; $("add").onclick = () => $("pick").click();
+$("pick").onchange = () => { shots.add($("pick").files); $("pick").value = ""; };
+for (const zone of [$("chat"), figure]) { zone.addEventListener("dragenter", () => $("chat").classList.add("drop")); for (const end of ["dragleave", "drop"]) zone.addEventListener(end, (e) => { if (end === "drop" || !zone.contains(e.relatedTarget)) $("chat").classList.remove("drop"); }); }
+$("words").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $("form").requestSubmit(); } };
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.isComposing) return;
+  if (hearing) hush(); else if (!quiet()) closeChat();
+});
+$("closeChat").onclick = closeChat;
+$("board").onclick = () => native({ t: "open", task: current && !current.chat ? current.id : "" });
+$("fresh").onclick = () => { switchTo(null); $("words").focus(); };
+
+report(); native({ t: "ready" }); look();
+</script>
+</body>
+</html>

@@ -71,14 +71,12 @@ class FollowupService:
         except AdapterError as e:
             ok, note = False, f"回读失败：{e}"
         if ok:
-            p.result = {**p.result, "回读确认": note}
-            self.store.save_proposal(p)
+            self.store.amend_proposal(p.id, result={**p.result, "回读确认": note})
             self.store.update_followup(f["id"], done=True, note=note)
             self.store.audit("proposal", p.id, "confirmed", "system", {"note": note})
             self._notify(p, f"{p.id} 回读确认：{note}")
         elif f["attempts"] + 1 >= CONFIRM_MAX_ATTEMPTS:
-            p.result = {**p.result, "回读确认": f"超时未确认：{note}"}
-            self.store.save_proposal(p)
+            self.store.amend_proposal(p.id, result={**p.result, "回读确认": f"超时未确认：{note}"})
             self.store.update_followup(f["id"], done=True, note=note)
             self.store.audit("proposal", p.id, "confirm_timeout", "system", {"note": note})
             self._notify(p, f"{p.id} 执行后约 1 小时仍未确认成功（{note}），请到平台人工检查。")
