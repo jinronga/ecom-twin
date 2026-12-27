@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -12,11 +13,13 @@ import threading
 import webbrowser
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+from . import service
+from .local_http import LocalServer
 from .config import load_settings
-from .paths import DATA_HOME, ENV_FILE
+from .paths import DATA_DIR, DATA_HOME, ENV_FILE
 from .feishu import FeishuError
 from .feishu_native import NativeFeishu
 from .setup_config import SetupConfig, feishu_credentials
@@ -34,8 +37,25 @@ class SetupApp:
         self.process = None
 
     def service_status(self):
+        """hosted：系统常驻的那个在跑（安装包或 ecom-twin start 起的），不归这个页面启停。"""
         running = self.process is not None and self.process.poll() is None
-        return {'running': running, 'exit_code': self.process.poll() if self.process else None}
+        hosted = service.status().get('state') == 'running'
+        return {'running': running or hosted, 'hosted': hosted and not running,
+                'exit_code': self.process.poll() if self.process else None}
+
+    def login(self, key):
+        """打开终端登录所选的 AI 工具。安装包里的人没有命令行环境，命令由这里写好。"""
+        if key not in {'claude_code', 'codex', 'cursor', 'opencode'}:
+            raise ValueError('不认识的运行时')
+        env = {k: os.environ[k] for k in ('ECOM_TWIN_HOME', 'ECOM_TWIN_RESOURCES', 'PYTHONDONTWRITEBYTECODE') if os.environ.get(k)}
+        command = shlex.join([sys.executable, '-m', 'ecom_twin.cli', '--config', str(self.config.config_path.resolve()), 'login', key])
+        script = DATA_DIR / 'login.command'
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text('#!/bin/sh\n' + ''.join(f'export {k}={shlex.quote(v)}\n' for k, v in env.items())
+                          + f'{command}\necho\necho "登录完成后可以关掉这个窗口"\n', encoding='utf-8')
+        script.chmod(0o700)
+        subprocess.run(['open', str(script)], check=True, timeout=10)
+        return {'ok': True}
 
     def monitoring(self):
         """只读返回本地调度快照；不返回凭据、open_id 或内部会话 token。"""
@@ -150,8 +170,12 @@ class SetupApp:
             if not app_id or not secret:
                 raise ValueError('请先保存 App ID 和 App Secret')
             return NativeFeishu(app_id, secret).check_connection()
+        if path == '/api/login':
+            return self.login(data.get('key'))
         if path == '/api/service/start':
             with self.lock:
+                if service.status().get('state') == 'running':
+                    raise ValueError('任务服务已经在后台常驻运行，不用再从这里启动')
                 if self.process is None or self.process.poll() is not None:
                     config = load_settings(self.config.config_path)
                     if not config.feishu.owner_open_id:
@@ -166,6 +190,8 @@ class SetupApp:
                         cwd=DATA_HOME, start_new_session=True)
             return self.service_status()
         if path == '/api/service/stop':
+            if data.get('from_page') and self.service_status()['hosted']:
+                raise ValueError('任务服务是后台常驻的，在菜单栏的盒子图标里选「停掉任务服务」，或运行 ecom-twin stop')
             with self.lock:
                 if self.process and self.process.poll() is None:
                     if os.name == 'posix':
@@ -219,9 +245,7 @@ class SetupApp:
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
-class SetupServer(ThreadingHTTPServer):
-    daemon_threads = True
-
+class SetupServer(LocalServer):
     def __init__(self, address, app):
         if address[0] != '127.0.0.1':
             raise ValueError('配置页面仅支持本机访问')

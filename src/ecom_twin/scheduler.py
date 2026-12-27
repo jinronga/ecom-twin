@@ -87,10 +87,17 @@ def health_check_job(store: Store, feishu: Any, owner_open_id: str, miaoshou: An
     return run
 
 
+def _beat(app: Any, now: datetime) -> None:
+    app.store.kv_set("serve:heartbeat", now.isoformat())
+    cu = app.settings.computer_use  # 任务服务手里这份配置才是真正生效的，控制台照它决定能不能在本地批
+    app.store.kv_set("serve:agent_can_click", "1" if cu.enabled or cu.applescript else "0")
+
+
 def build_jobs(app: Any, memory: Any, miaoshou: Any | None, intake: Any = None) -> list[Job]:
     jobs = [
         *([Job("intake_flush", timedelta(seconds=5), lambda now: intake.flush(now))] if intake else []),
         Job("approval_sweep", timedelta(minutes=1), lambda now: app.approvals.sweep(now)),
+        Job("console_decisions", timedelta(seconds=1), lambda now: app.approvals.run_console_decisions(now)),
         Job("approval_cards", timedelta(seconds=5), lambda now: app.approvals.flush_cards(now)),
         Job("board_flush", timedelta(seconds=5), lambda now: app.board.flush(now, seconds=5)),
         Job("board_export", timedelta(seconds=30), lambda now: app.board.export_logs()),
@@ -105,7 +112,7 @@ def build_jobs(app: Any, memory: Any, miaoshou: Any | None, intake: Any = None) 
     jobs.append(Job("daily_report", timedelta(minutes=10),
                     lambda now: (lambda day: report.run(day) if day else None)(report.due(now))))
     jobs.append(Job("radar", timedelta(seconds=30), radar_job(app, memory, getattr(intake, "dispatcher", None))))
-    jobs.append(Job("serve_heartbeat", timedelta(seconds=20), lambda now: app.store.kv_set("serve:heartbeat", now.isoformat())))
+    jobs.append(Job("serve_heartbeat", timedelta(seconds=20), lambda now: _beat(app, now)))
     if miaoshou is not None and getattr(app, "shadow", None) is not None:
         jobs.append(Job("shadow_collect_publish", timedelta(hours=1), lambda now: app.shadow.collect_publish(miaoshou, now)))
     if miaoshou is not None:

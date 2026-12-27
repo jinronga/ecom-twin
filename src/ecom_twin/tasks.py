@@ -44,6 +44,39 @@ def title_from_text(text: str, limit: int = TITLE_MAX) -> str:
     return head + "…"
 
 
+STOPPED_REPLY = "已停下。要改什么直接说，我接着做。"
+
+
+def stop_task(app, task_id: str) -> str:
+    """叫停一个任务，返回给人看的说明。控制台、小人、飞书里说「停」都走这里。
+
+    在排队的直接取消；在跑的留个标记，任务服务一秒内看到就结束那个进程。已批准、正在写店铺的不停：
+    写到一半断掉比写完更难收拾。"""
+    store = app.store
+    task = store.get_task(task_id)
+    if task is None:
+        raise KeyError(task_id)
+    if task.status == TaskStatus.EXECUTING:
+        return "已批准的操作正在写店铺，停不了，等它写完再处理"
+    from .radar import serve_alive
+    queue = store.get_task_queue(task_id) or {}
+    running = store.active_run(task_id) is not None
+    if running and not serve_alive(store):  # 任务服务已经不在了，那一轮早断了，只是没来得及登记
+        store.end_run(task_id)
+        running = False
+    dequeued = store.cancel_task_queue(task_id)  # 跑着的时候又补的话也一起停，不然停完马上又跑起来
+    if not running and not dequeued and task.status != TaskStatus.RUNNING:
+        return "它现在没在跑"
+    store.audit("task", task_id, "stop_requested", "owner", {"queue": queue.get("state", "")})
+    if running:
+        store.request_stop(task_id)
+        return "正在停，刚补的话也先不做" if dequeued else "正在停"
+    app.tasks.set_status(task_id, TaskStatus.WAITING, blocker="负责人叫停了，等你说下一步")
+    if task.source == TaskSource.CHAT or store.list_chat_messages(task_id):
+        store.add_chat_message(task_id, "assistant", STOPPED_REPLY)
+    return "已停下"
+
+
 class TaskService:
     def __init__(self, store: Store, board: BoardSync):
         self.store = store

@@ -39,7 +39,7 @@
 <div class="sidebar"><div class="sidebar-panel"><h3>先在飞书完成这 4 步</h3><ol class="checklist"><li>创建企业自建应用<p>启用机器人能力，应用可用范围包含负责人。</p></li><li>申请消息权限<p>接收单聊消息、读取消息和以机器人身份发送消息。</p></li><li>订阅消息事件<p>选择「使用长连接接收事件」，添加 <code>im.message.receive_v1</code>。</p></li><li>发布应用版本<p>完成权限审批后，再测试连接与私聊消息。</p></li></ol><a class="link" href="https://open.feishu.cn/app" target="_blank" rel="noopener noreferrer">打开飞书开放平台 ↗</a></div>
 <p class="note"><strong>认证成功 ≠ 消息已接通</strong><br>连接测试验证应用凭证和机器人信息。启动服务后，私聊发送任务，收到建单回执才算接通。</p>
 <section class="panel"><div class="section-head"><div><h2>开始接收任务</h2><p>保持本地配置服务运行。</p></div></div><div class="fields"><button type="button" class="primary" id="start" data-busy style="width:100%">启动任务服务</button><button type="button" id="stop" style="width:100%;margin-top:10px">停止任务服务</button><p class="hint" style="margin-top:15px">在飞书私聊机器人：<br>“列出我的 TikTok 店铺”<br><br>引用回复汇报可以继续任务；写操作通过文字审批。</p></div></section>
-<p class="note">首次安装后，请在终端登录所选 agent：<br>在项目目录执行：<br><code>.venv/bin/ecom-twin login claude_code</code><br>也可将末尾改为 <code>codex</code>、<code>cursor</code> 或 <code>opencode</code>。<br><br>关闭配置服务会停止从此页面启动的任务服务。</p>
+<p class="note">工具装好后，还要登录一次账号：<br><button type="button" id="login" data-busy style="margin:8px 0">登录默认运行时</button><br>会打开终端窗口，按提示在浏览器里登录。换了默认或备用运行时，要各登录一次。<br><br>从这个页面启动的任务服务，关掉配置程序就会停；后台常驻的不受影响。</p>
 </div>
 </div>
 </div>
@@ -85,7 +85,7 @@ const toolLabels={feishu_sdk:'飞书连接组件',claude_code:'Claude Code',code
 function notify(text,error=false){$('notice').hidden=false;$('notice').textContent=text;$('notice').classList.toggle('error',error);}
 async function api(path,body){const response=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Setup-Token':token,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw new Error(data.error||'请求失败');return data;}
 function busy(value){document.querySelectorAll('[data-busy]').forEach(button=>button.disabled=value);}
-function service(state){$('service-badge').textContent=state.running?'任务服务运行中':state.exit_code!==null&&state.exit_code!==undefined?'任务服务已退出':'服务未启动';$('service-badge').classList.toggle('good',state.running);$('service-detail').textContent=state.running?'正在接收飞书消息':state.exit_code?'退出码 '+state.exit_code+'；运行 ecom-twin serve 查看原因':'配置保存后即可启动';$('start').disabled=state.running||jobActive;$('stop').disabled=!state.running;}
+function service(state){$('start').disabled=!!state.hosted;$('start').textContent=state.hosted?'已在后台常驻运行':'启动任务服务';$('service-badge').textContent=state.running?'任务服务运行中':state.exit_code!==null&&state.exit_code!==undefined?'任务服务已退出':'服务未启动';$('service-badge').classList.toggle('good',state.running);$('service-detail').textContent=state.hosted?'后台常驻，在菜单栏图标里停':state.running?'正在接收飞书消息':state.exit_code?'退出码 '+state.exit_code+'；运行 ecom-twin serve 查看原因':'配置保存后即可启动';$('start').disabled=state.running||jobActive;$('stop').disabled=!state.running;}
 function setInput(id,value){$(id).value=value||'';}
 function shops(){return [...new Set($('shops').value.split(/[\n,，]/).map(v=>v.trim()).filter(Boolean))];}
 function renderApprovers(){const existing={};$('approvers').querySelectorAll('.approver').forEach(row=>existing[row.dataset.shop]={primary:row.querySelector('[data-role="primary"]').value,delegate:row.querySelector('[data-role="delegate"]').value});$('approvers').replaceChildren();shops().forEach(shop=>{const row=document.createElement('div');row.className='approver';row.dataset.shop=shop;const title=document.createElement('strong');title.textContent=shop+' · 审批人';row.append(title);const pair=document.createElement('div');pair.className='two';['primary','delegate'].forEach(role=>{const input=document.createElement('input');input.dataset.role=role;input.placeholder=role==='primary'?'主审批人 ou_…（留空使用负责人）':'代理审批人 ou_…（可选）';input.setAttribute('aria-label',shop+(role==='primary'?'主审批人':'代理审批人'));input.value=(existing[shop]||config.approvers?.[shop]||{})[role]||'';pair.append(input)});row.append(pair);$('approvers').append(row);});}
@@ -102,7 +102,8 @@ $('test').onclick=()=>runAction(async()=>{if(dirty)throw new Error('有尚未保
 $('prepare').onclick=()=>runAction(async()=>{if(dirty)throw new Error('请先保存运行时选择和路径');await watchJob((await api('/api/install',{})).job_id);});
 $('refresh').onclick=()=>runAction(async()=>{if(dirty)throw new Error('有尚未保存的修改，请先保存');await refresh();notify('工具状态已刷新');});
 $('start').onclick=()=>runAction(async()=>{if(dirty)throw new Error('请先保存配置');service(await api('/api/service/start',{}));notify('任务服务正在启动，请留意右上角运行状态，再在飞书中私聊机器人。');});
-$('stop').onclick=()=>runAction(async()=>{service(await api('/api/service/stop',{}));notify('任务服务已停止');});
+$('stop').onclick=()=>runAction(async()=>{service(await api('/api/service/stop',{from_page:true}));notify('任务服务已停止');});
+$('login').onclick=()=>runAction(async()=>{await api('/api/login',{key:$('runtime-default').value});notify('已打开终端窗口，按提示完成登录。');});
 $('shops').addEventListener('change',renderApprovers);document.addEventListener('input',event=>{if(event.target.matches('input,select,textarea'))dirty=true;});document.addEventListener('change',event=>{if(event.target.matches('select'))dirty=true;});
 runAction(async()=>{const data=await refresh();const active=Object.keys(data.active_jobs||{});if(active.length)await watchJob(active[0]);});
 setInterval(async()=>{try{service(await api('/api/service'));if($('monitor-view').classList.contains('visible'))refreshMonitor();}catch{}},5000);

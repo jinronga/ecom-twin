@@ -18,7 +18,7 @@ from typing import Any, Callable, TextIO
 from . import __version__
 from .adapters.base import AdapterError
 from .browser import BrowserError, capture_page
-from . import desktop
+from . import desktop, files, guard
 from .desktop import DesktopError
 from .feishu import FeishuError
 from .platform_browser import PlatformBrowser, PlatformError
@@ -233,6 +233,13 @@ class ToolServer:
                  self._propose_memory),
             Tool("ask_owner", "缺少只有负责人知道的信息时，向负责人提问。提问后任务进入「等待回复」，负责人回复后任务会被唤醒",
                  _obj({"question": s}, ["question"]), self._ask_owner),
+            Tool("deliver_table", "把结果做成一份 Excel 表格，只交给负责人（群里来的任务也只私聊他），控制台和桌面小人里也能打开。"
+                 "数据超过十来行、或者负责人要拿去用的，用它，不要把长表格写进汇报。columns 是表头，rows 是一行一个数组；"
+                 "单号、商品 ID 这类长数字按文字传。数字照样只能来自工具返回的数据",
+                 _obj({"name": s, "columns": {"type": "array", "items": s},
+                       "rows": {"type": "array", "items": {"type": "array"}}}, ["name", "columns", "rows"]), self._deliver_table),
+            Tool("deliver_file", "把任务工作目录里已有的文件（截图、下载的单据、负责人发来的附件）交给负责人，群里来的任务也只私聊他",
+                 _obj({"path": s}, ["path"]), self._deliver_file),
             Tool("notify_chat", "在任务来源群里主动发一条新消息知会同事（代发）。需要该群开放 notify 权限，默认关闭；"
                  "没权限时把内容写进汇报，由负责人决定。一句话说结论，不超过 500 字，不能 @所有人，不能带密钥；"
                  "不合规会被拒收，报错里写着怎么改，改完重发",
@@ -685,6 +692,17 @@ class ToolServer:
         return {"ok": True, "提问位置": "来源群的 thread" if in_group else "负责人私聊",
                 "说明": "已提问，任务进入等待回复；可以先结束本轮，回复到达后会被唤醒"}
 
+    def _workdir(self) -> Path:
+        return Path(self.evidence_dir).parent
+
+    def _deliver_table(self, a):
+        path = files.deliver_table(self.app.store, self._workdir(), self.task_id, a["name"], a["columns"], a["rows"])
+        return {"ok": True, "文件": path.name, "行数": len(a["rows"]), "说明": "这一轮正常做完后发给负责人本人（不发群里），汇报里提一句文件名就行"}
+
+    def _deliver_file(self, a):
+        path = files.deliver_file(self.app.store, self._workdir(), self.task_id, a["path"])
+        return {"ok": True, "文件": path.name, "说明": "这一轮正常做完后发给负责人本人（不发群里），汇报里提一句文件名就行"}
+
     def _notify_chat(self, a):
         from .outbound import Outbound
         task = self.app.store.get_task(self.task_id)
@@ -733,7 +751,15 @@ class ToolServer:
             return f"{type(e).__name__}: {e}", True
         self._note_context(name, arguments or {})
         self.app.tasks.heartbeat(self.task_id)
-        return (result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)), False
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+        buyer = str((arguments or {}).get("buyer_message") or "") if name.startswith("cs_") else ""
+        if name in guard.EXTERNAL_TOOLS:
+            # 内部平台的页面上本来就有「全部删除」这类按钮，不算
+            text = guard.check(self.app.store, self.task_id, name, text,
+                               (guard.DESTRUCTIVE,) if name == "platform_open" else ())
+        elif buyer:  # 买家的原话是 agent 填在参数里的，提醒加在返回结果前面
+            text = guard.check(self.app.store, self.task_id, "买家消息", buyer).removesuffix(buyer) + text
+        return text, False
 
     def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         method, mid = msg.get("method"), msg.get("id")
@@ -794,7 +820,7 @@ def tool_names(desktop: bool = False) -> list[str]:
             "staging_claim_to_tiktok", "staging_claim_to_shop", "staging_get_listing", "staging_edit_listing",
             "feishu_context", "feishu_chat_history", "feishu_thread", "feishu_search",
             "get_shop_context", "load_sop", "capture_page", "platform_list", "platform_open",
-            "submit_proposal", "report_step", "read_memory", "search_memory", "propose_memory", "ask_owner", "notify_chat",
+            "submit_proposal", "report_step", "read_memory", "search_memory", "propose_memory", "ask_owner", "deliver_table", "deliver_file", "notify_chat",
             "annotate_screenshot"]
 
 

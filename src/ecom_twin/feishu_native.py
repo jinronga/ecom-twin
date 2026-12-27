@@ -94,32 +94,52 @@ class NativeFeishu(LarkCliFeishu):
         return {'ok': True, 'bot_name': bot.get('app_name') or bot.get('name') or '飞书机器人',
                 'message': '应用认证和机器人信息读取成功。消息订阅需在飞书后台开启长连接并实测。'}
 
-    def reply_image(self, message_id: str, image_path: str, in_thread: bool = False) -> str:
-        """上传图片拿 image_key，再回复到消息的 thread（证据截图）。"""
-        path = Path(image_path)
+    def _upload(self, endpoint: str, fields: dict[str, str], file_field: str, path: Path) -> dict[str, Any]:
         boundary = 'ecomtwin' + os.urandom(8).hex()
-        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="image_type"\r\n\r\nmessage\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{path.name}"\r\n'
+        body = ''.join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items())
+        body = (body + f'--{boundary}\r\nContent-Disposition: form-data; name="{file_field}"; filename="{path.name}"\r\n'
                 'Content-Type: application/octet-stream\r\n\r\n').encode() + path.read_bytes() + \
             f'\r\n--{boundary}--\r\n'.encode()
-        request = urllib.request.Request(BASE_URL + '/open-apis/im/v1/images', method='POST', data=body,
+        request = urllib.request.Request(BASE_URL + endpoint, method='POST', data=body,
                                          headers={'Authorization': 'Bearer ' + self.tenant_token(),
                                                   'Content-Type': f'multipart/form-data; boundary={boundary}'})
+        data = self._json_response(request).get('data')
+        return data if isinstance(data, dict) else {}
+
+    def reply_file(self, message_id: str, file_path: str, in_thread: bool = False) -> str:
+        """上传文件（表格、PDF）再回复到消息的 thread。"""
+        path = Path(file_path)
         try:
-            payload = self._json_response(request)
+            data = self._upload('/open-apis/im/v1/files', {'file_type': 'stream', 'file_name': path.name}, 'file', path)
         except FeishuError as error:
-            raise FeishuError(f'上传图片失败：{error}') from None
-        data = payload.get('data')
-        image_key = data.get('image_key') if isinstance(data, dict) else None
-        if not image_key:
-            raise FeishuError('上传图片失败：没有返回 image_key')
-        body = {'msg_type': 'image', 'content': json.dumps({'image_key': image_key})}
+            raise FeishuError(f'上传文件失败：{error}') from None
+        if not data.get('file_key'):
+            raise FeishuError('上传文件失败：没有返回 file_key')
+        return self._reply_key(message_id, 'file', {'file_key': data['file_key']}, in_thread)
+
+    def _reply_key(self, message_id: str, msg_type: str, content: dict[str, str], in_thread: bool) -> str:
+        body: dict[str, Any] = {'msg_type': msg_type, 'content': json.dumps(content)}
         if in_thread:
             body['reply_in_thread'] = True
-        data = self._api('POST', f'/open-apis/im/v1/messages/{message_id}/reply', data=body)
-        return data['message_id']
+        return self._api('POST', f'/open-apis/im/v1/messages/{message_id}/reply', data=body)['message_id']
 
-    def download_image(self, message_id: str, image_key: str, destination: str | Path) -> Path:
+    def reply_image(self, message_id: str, image_path: str, in_thread: bool = False) -> str:
+        """上传图片拿 image_key，再回复到消息的 thread（证据截图）。"""
+        try:
+            data = self._upload('/open-apis/im/v1/images', {'image_type': 'message'}, 'image', Path(image_path))
+        except FeishuError as error:
+            raise FeishuError(f'上传图片失败：{error}') from None
+        image_key = data.get('image_key')
+        if not image_key:
+            raise FeishuError('上传图片失败：没有返回 image_key')
+        return self._reply_key(message_id, 'image', {'image_key': image_key}, in_thread)
+
+    def download_file(self, message_id: str, file_key: str, destination: str | Path) -> Path:
+        """下载入站文件，规则和图片一样；文件名和类型由调用方核对。"""
+        path = Path(destination)
+        return self.download_image(message_id, file_key, path, kind='file').rename(path)
+
+    def download_image(self, message_id: str, image_key: str, destination: str | Path, kind: str = 'image') -> Path:
         """下载入站图片到任务工作目录，限制大小并以临时文件原子落盘。
 
         图片可能包含账号或密码，因此不返回正文、不打印 image_key，目标文件权限为 0600。
@@ -129,7 +149,7 @@ class NativeFeishu(LarkCliFeishu):
         path = Path(destination)
         path.parent.mkdir(parents=True, exist_ok=True)
         url = (f'/open-apis/im/v1/messages/{urllib.parse.quote(message_id, safe="")}'
-               f'/resources/{urllib.parse.quote(image_key, safe="")}?type=image')
+               f'/resources/{urllib.parse.quote(image_key, safe="")}?type={kind}')
         request = urllib.request.Request(BASE_URL + url, method='GET',
                                          headers={'Authorization': 'Bearer ' + self.tenant_token()})
         temporary = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
@@ -175,7 +195,7 @@ def normalize_message(payload: dict[str, Any]) -> dict[str, Any] | None:
     if sender.get('sender_type') != 'user':
         return None
     message_type = message.get('message_type')
-    if message_type not in {'text', 'image', 'post'}:
+    if message_type not in {'text', 'image', 'post', 'file'}:
         return None
     try:
         raw_content = message.get('content') or '{}'
@@ -196,6 +216,10 @@ def normalize_message(payload: dict[str, Any]) -> dict[str, Any] | None:
             return None
         image_keys.append(image_key)
         text = '[飞书图片消息]'
+    elif message_type == 'file':
+        if not content.get('file_key') or not isinstance(content.get('file_name'), str):
+            return None
+        text = f"[飞书文件] {content['file_name']}"
     else:
         # 飞书客户端通常把“文字 + 多张图片”编码为 post 富文本。
         # 支持 zh_cn/en_us 等 locale，并递归提取文字和图片资源键。
@@ -226,6 +250,9 @@ def normalize_message(payload: dict[str, Any]) -> dict[str, Any] | None:
             return None
         if image_keys:
             text = text or '[飞书图文消息]'
+    for mention in message.get('mentions') or []:  # 正文里的 @ 是占位符（@_user_1），换成名字，群里点名才认得出来
+        if mention.get('key') and mention.get('name'):
+            text = text.replace(mention['key'], '@' + mention['name'])
     sender_id = (sender.get('sender_id') or {}).get('open_id')
     if not sender_id or not message.get('message_id'):
         return None
@@ -234,6 +261,11 @@ def normalize_message(payload: dict[str, Any]) -> dict[str, Any] | None:
             'chat_type': message.get('chat_type'), 'content': text,
             'parent_id': message.get('parent_id', ''), 'root_id': message.get('root_id', ''),
             'chat_id': message.get('chat_id', '')}
+    if str(message.get('create_time') or '').isdigit():
+        result['create_time'] = int(message['create_time'])  # 毫秒
+    if message_type == 'file':
+        result['message_type'] = 'file'
+        result['file_keys'] = [{'key': content['file_key'], 'name': content['file_name']}]
     if image_keys:
         result['prompt_content'] = text
         result['content'] = '[飞书图片消息]' if message_type == 'image' else '[飞书图文消息]'

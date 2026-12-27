@@ -205,7 +205,7 @@ def flow():
 
 def workflow():
     """工作原理：一张图看清任务入口、Agent 工具边界和结果留存。"""
-    s = Svg(1200, 830, "工作原理图：飞书或定时任务进入任务入口，交给 Agent；Agent 通过 MCP 查询或修改暂存区，"
+    s = Svg(1200, 856, "工作原理图：飞书或定时任务进入任务入口，交给 Agent；Agent 通过 MCP 查询或修改暂存区，"
                        "写店铺必须提交提案并经人工审批后由执行器执行；结果核验后回复飞书，并写入 SQLite 和业务记忆")
     tones = {
         "source": ("#eef6ff", "#4f7fb8", "#18324b"),
@@ -240,7 +240,7 @@ def workflow():
     s.path("M600,170 L600,202")
     s.path("M600,260 L600,292")
     s.path("M600,346 L600,372 L210,372 L210,400", label="查询 / 证据", lx=392, ly=364)
-    s.path("M600,346 L600,400", label="草稿 / 暂存", lx=608, ly=380, lanchor="start")
+    s.path("M600,346 L600,400", label="草稿 / 暂存", lx=608, ly=391, lanchor="start")
     s.path("M600,346 L600,372 L990,372 L990,400", accent=True, label="对外执行", lx=805, ly=364)
     s.path("M990,458 L990,490", accent=True)
     s.path("M990,548 L990,580", accent=True, label="批准", lx=998, ly=566, lanchor="start")
@@ -252,7 +252,7 @@ def workflow():
     s.path("M600,722 L600,748")
     s.path("M600,722 L210,722 L210,748")
     s.path("M600,722 L990,722 L990,748")
-    s.text(30, 812, "边界：Agent 可以直接查询和修改暂存区；真正写店铺或执行不可撤回动作，必须经过提案、人工审批和执行器复核。",
+    s.text(40, 838, "边界：Agent 可以直接查询和修改暂存区；真正写店铺或执行不可撤回动作，必须经过提案、人工审批和执行器复核。",
            11, 500, MUTED, "start")
     return s.render()
 

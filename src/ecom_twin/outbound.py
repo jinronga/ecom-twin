@@ -195,13 +195,19 @@ class Outbound:
             return self.app.feishu.reply_text(message_id, text), False
 
     def image_to(self, task_id: str, message_id: str, path: str) -> str:
+        return self._attach(task_id, message_id, path, "image", self.app.feishu.reply_image)
+
+    def file_to(self, task_id: str, message_id: str, path: str) -> str:
+        return self._attach(task_id, message_id, path, "file", self.app.feishu.reply_file)
+
+    def _attach(self, task_id: str, message_id: str, path: str, kind: str, send: Any) -> str:
         if self.app.settings.feishu.reply_in_thread:
             try:
-                msg_id = self.app.feishu.reply_image(message_id, path, in_thread=True)
+                msg_id = send(message_id, path, in_thread=True)
             except FeishuError:
-                msg_id = self.app.feishu.reply_image(message_id, path)
+                msg_id = send(message_id, path)
         else:
-            msg_id = self.app.feishu.reply_image(message_id, path)
-        self.app.store.add_outbound(task_id, "", message_id, "image", "thread", path, msg_id)
+            msg_id = send(message_id, path)
+        self.app.store.add_outbound(task_id, "", message_id, kind, "thread", path, msg_id)
         self.app.store.link_report(msg_id, task_id)
         return msg_id

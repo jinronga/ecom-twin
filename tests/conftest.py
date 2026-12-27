@@ -16,6 +16,7 @@ SHOP = "tiktok:10001"
 class FakeMiaoshou:
     def __init__(self):
         self.titles = {"901": "Pet Hair Remover", "902": "Feeding Mat"}
+        self.boxes = {"901": {"901-Blue": {"price": 12.99}}, "902": {"902-Grey": {"price": 16.99}}}
         self.published = []
         self.publish_error = None
         self.published_list = []
@@ -35,7 +36,7 @@ class FakeMiaoshou:
         if str(detail_id) in self.listings:
             entry = self.listings[str(detail_id)]
             return {"ossMd5": entry["md5"], "claimToShopIds": entry["shops"], "shopCollectItemInfo": dict(entry["info"])}
-        return {"shopCollectItemInfo": {"title": self.titles[str(detail_id)]}}
+        return {"shopCollectItemInfo": {"title": self.titles[str(detail_id)], "skuMap": {k: dict(v) for k, v in self.boxes[str(detail_id)].items()}}}
 
     # ---- 采集箱暂存区（有状态的假实现） ----
     def common_fetch_item(self, links):
@@ -77,6 +78,10 @@ class FakeMiaoshou:
         self.writes.append(("claim_to_shop", tuple(detail_ids)))
 
     def tiktok_shop_item_save(self, detail_id, shop_id, oss_md5, item_info):
+        if str(detail_id) in self.boxes:
+            self.boxes[str(detail_id)] = item_info["skuMap"]
+            self.writes.append(("listing_save", detail_id))
+            return
         entry = self.listings[str(detail_id)]
         assert oss_md5 == entry["md5"], "ossMd5 不匹配"
         entry["info"], entry["md5"] = item_info, entry["md5"] + "+"

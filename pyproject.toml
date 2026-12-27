@@ -14,6 +14,13 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 evidence = ["Pillow>=10,<13"]
+pet = [
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-WebKit>=10; sys_platform == 'darwin'",
+    "sherpa-onnx>=1.12; sys_platform == 'darwin'",
+    "sounddevice>=0.5; sys_platform == 'darwin'",
+    "numpy>=2; sys_platform == 'darwin'",
+]
 
 [project.scripts]
 ecom-twin = "ecom_twin.cli:main"
@@ -22,7 +29,7 @@ ecom-twin = "ecom_twin.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ecom_twin = ["prompts/*.md", "web/*.html"]
+ecom_twin = ["prompts/*.md", "web/*.html", "web/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

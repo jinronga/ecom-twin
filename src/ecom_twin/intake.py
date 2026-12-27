@@ -17,11 +17,13 @@ import json
 import re
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
 
+from . import guard
 from .models import TaskSource
 from .store import utcnow
 from .tasks import PENDING_SCENE, title_from_text
@@ -78,6 +80,10 @@ class RuntimeJudge:
             return value if isinstance(value, dict) else None
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
+
+
+# 在任务的回复里只说这么一句，就是叫停；多说了别的（「先停下，改成 30%」）照常当补充要求
+STOP = re.compile(r"(先)?(停|停下|停一下|停止|别做了|不用做了|别跑了|取消)(吧|了)?[。.!！]*")
 
 
 @dataclass
@@ -267,6 +273,7 @@ class Intake:
         self.dispatcher = dispatcher
         self.engine = MergeEngine(app, judge)
         self.cfg = app.settings.intake
+        self._flushing = threading.RLock()
 
     # ---- 过滤 ----
     def _ask_window_open(self, chat_id: str, now: datetime) -> bool:
@@ -300,28 +307,85 @@ class Intake:
 
     # ---- 攒批 ----
     def flush(self, now: datetime | None = None) -> list[str]:
-        now = now or utcnow()
+        with self._flushing:  # 收消息的线程和定时线程都会来，同一批不能处理两遍
+            return self._flush(now or utcnow())
+
+    MAX_ATTEMPTS = 3
+
+    def _batches(self, group: list[dict], quiet: float) -> list[list[dict]]:
+        """一个人在一个会话里攒下的消息，拆成一件件事：回复的不是同一条、中间隔了很久、单说一句「停」，都各算各的。
+        补收时几小时的消息会一起到，所以按原来的发送时间算间隔，不按收到的时间。"""
+        batches: list[list[dict]] = []
+        for m in sorted(group, key=lambda m: (m.get("create_time") or 0, m["id"])):
+            last = batches[-1][-1] if batches else None
+            target = m.get("parent_id") or m.get("root_id") or ""
+            apart = last is None or target != (last.get("parent_id") or last.get("root_id") or "") \
+                or self._is_stop(m) or self._is_stop(last) \
+                or (m.get("create_time") and last.get("create_time") and m["create_time"] - last["create_time"] > max(quiet, 60) * 1000)
+            batches.append([m]) if apart else batches[-1].append(m)
+        return batches
+
+    def _is_stop(self, msg: dict) -> bool:
+        return msg["sender_id"] == self.app.settings.feishu.owner_open_id and bool(STOP.fullmatch((msg.get("text") or "").strip()))
+
+    def _flush(self, now: datetime) -> list[str]:
         receipts = []
         for group in self.app.store.buffer_groups():
             quiet = self.cfg.p2p_quiet_seconds if group[0]["chat_type"] == "p2p" else self.cfg.quiet_seconds
             last = datetime.fromisoformat(group[-1]["received_at"])
             if (now - last).total_seconds() < quiet:
                 continue
-            self.app.store.buffer_delete([m["id"] for m in group])
-            receipt = self.process(group, now)
-            if receipt:
-                receipts.append(receipt)
+            for batch in self._batches(group, quiet):
+                try:
+                    receipt = self._stop(batch[0]) if self._is_stop(batch[0]) else self.process(batch, now)
+                except Exception as e:  # noqa: BLE001 —— 一批出错不影响别的；还没归到任务的留着再试，不能悄悄丢了
+                    receipt = None
+                    self.app.store.audit("message", batch[0]["message_id"], "intake_failed", "system",
+                                         {"error": f"{type(e).__name__}: {e}"[:300], "attempts": batch[0].get("attempts") or 0})
+                    if not any(self.app.store.message_linked(m["message_id"]) for m in batch) \
+                            and int(batch[0].get("attempts") or 0) + 1 < self.MAX_ATTEMPTS:
+                        for m in batch:
+                            self.app.store.buffer_retry(m)
+                        continue
+                self.app.store.buffer_delete([m["id"] for m in batch])
+                if receipt:
+                    receipts.append(receipt)
         return receipts
+
+    def _receipt(self, task_id: str, text: str, reply_to: str | None = None) -> None:
+        """回执发不出去只记一笔：活已经要接了，不能因为一句「收到」没发成就把任务丢在半路。"""
+        try:
+            self.dispatcher.outbound.to_task(task_id, text, "receipt", reply_to=reply_to)
+        except Exception as e:  # noqa: BLE001
+            self.app.store.audit("task", task_id, "receipt_failed", "system", {"error": str(e)[:300]})
+
+    def _stop(self, msg: dict) -> str:
+        """负责人单说了一句「停」。先看回的是哪个任务；没回复谁，这个会话里又正好只有一个在跑，就是它；否则问清楚。"""
+        store, hit = self.app.store, self.engine.reply_target(msg)
+        running = [t["task_id"] for t in store.active_runs() + store.list_task_queue(("queued",))]
+        here = {tid for tid in running if store.get_task(tid).origin_chat_id == msg["chat_id"]}
+        task_id = hit[0] if hit else here.pop() if len(here) == 1 else None
+        if task_id is None:
+            text = "没看出要停哪个任务，请在那个任务的消息下面回复「停」。"
+            self.app.feishu.reply_text(msg["message_id"], text)
+            return text
+        store.add_task_message(task_id, msg, "叫停", True)
+        store.link_message_task(msg["message_id"], task_id)
+        text = f"{task_id}：{self.dispatcher.stop_task(task_id)}。"
+        self._receipt(task_id, text, msg["message_id"])
+        return text
 
     def _prompt_text(self, msgs: list[dict], task_id: str) -> str:
         """交给 agent 的原话：图片消息由调度器下载附件后换成附件路径说明。"""
         parts = []
         for m in msgs:
-            if m.get("image_key") or m.get("image_keys"):
+            if m.get("image_key") or m.get("image_keys") or m.get("file_keys"):
                 parts.append(self.dispatcher._message_prompt({**m, "content": m.get("text", "")}, task_id))
             elif m.get("prompt_content") or m.get("text"):
                 parts.append(m.get("prompt_content") or m["text"])
-        return "\n".join(parts)
+        # 负责人自己说「把这批全部下架」是正常交代，提示词里已经要求先问；别人说的才需要系统提醒
+        owner = all(m.get("sender_id") == self.app.settings.feishu.owner_open_id for m in msgs)
+        return guard.check(self.app.store, task_id, "飞书消息", "\n".join(parts), (guard.DESTRUCTIVE,) if owner else ())
 
     # ---- 处理一批 ----
     def process(self, msgs: list[dict], now: datetime) -> str | None:
@@ -351,7 +415,7 @@ class Intake:
                 self.app.store.add_task_message(task.id, m, decision.layer, True)
                 self.app.store.link_message_task(m["message_id"], task.id)
             receipt = f"收到，已建任务 {task.id}。"
-            self.dispatcher.outbound.to_task(task.id, receipt, "receipt")
+            self._receipt(task.id, receipt)
             where = "飞书私聊里" if is_p2p else f"群 {first['chat_id']} 里，{sender_label}"
             prompt = self._prompt_text(msgs, task.id)
             self.dispatcher._submit(task.id, f"负责人{where}交代的任务：\n{prompt}" if is_p2p
@@ -369,7 +433,7 @@ class Intake:
         if not decision.drive:
             return None  # 静音：只记录，不唤醒 agent
         receipt = f"已并回 {task.id}，继续处理。"
-        self.dispatcher.outbound.to_task(task.id, receipt, "receipt", reply_to=msgs[-1]["message_id"])
+        self._receipt(task.id, receipt, msgs[-1]["message_id"])
         self.dispatcher._submit(task.id, f"{sender_label}的新消息（{decision.layer}：{decision.reason}）："
                                          f"\n{self._prompt_text(msgs, task.id)}", resume=True)
         return receipt

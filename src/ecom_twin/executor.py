@@ -15,7 +15,7 @@ from .actions import ActionHandler
 from .adapters.base import AdapterError
 from .config import Limits
 from .models import Proposal, ProposalStatus
-from .store import Store, utcnow
+from .store import StaleProposal, Store, utcnow
 
 
 @dataclass
@@ -90,6 +90,16 @@ class Executor:
         handler = self.handlers[p.action]
         # 同一店铺串行执行（DESIGN.md 14.1 一致性）
         with self._lock_for(p.shop_key):
+            # 先抢执行权：只有把「已批准」改成「执行中」的那一次能往下走，别的线程、进程都停在这里
+            p = self.store.get_proposal(proposal_id)
+            if p.status != ProposalStatus.APPROVED:
+                return ExecutionOutcome(p.id, p.status, "not_approved")
+            p.status = ProposalStatus.EXECUTING
+            try:
+                self.store.save_proposal(p)
+            except StaleProposal:
+                return ExecutionOutcome(p.id, self.store.get_proposal(proposal_id).status, "not_approved")
+            self.on_change(p)
             if p.expires_at and now > p.expires_at:
                 return self._finish(p, ProposalStatus.EXPIRED, "expired")
 
@@ -108,10 +118,6 @@ class Executor:
             if violations:
                 self.store.add_execution(p.id, p.shop_key, snapshot=snapshot, request=None, outcome="limit")
                 return self._finish(p, ProposalStatus.FAILED, "limit", violations)
-
-            p.status = ProposalStatus.EXECUTING
-            self.store.save_proposal(p)
-            self.on_change(p)
 
             try:
                 request, response = handler.apply(p)

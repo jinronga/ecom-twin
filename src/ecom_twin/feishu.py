@@ -77,6 +77,7 @@ class FeishuClient(Protocol):
     def reply_text(self, message_id: str, text: str, in_thread: bool = False) -> str: ...
     def get_parent_id(self, message_id: str) -> str | None: ...
     def reply_image(self, message_id: str, image_path: str, in_thread: bool = False) -> str: ...
+    def reply_file(self, message_id: str, file_path: str, in_thread: bool = False) -> str: ...
     def send_chat_text(self, chat_id: str, text: str) -> str: ...
     def base_create(self, app_token: str, table_id: str, fields: dict[str, Any]) -> str: ...
     def base_update(self, app_token: str, table_id: str, record_id: str, fields: dict[str, Any]) -> None: ...
@@ -166,6 +167,24 @@ class LarkCliFeishu:
         data = self._api("POST", f"/open-apis/im/v1/messages/{message_id}/reply", data=body)
         return data["message_id"]
 
+    def reply_file(self, message_id: str, file_path: str, in_thread: bool = False) -> str:
+        """上传文件（表格、PDF）再回复到消息的 thread。"""
+        cmd = [self.binary, "api", "POST", "/open-apis/im/v1/files", "--as", self.identity, "--format", "json",
+               "--data", json.dumps({"file_type": "stream", "file_name": os.path.basename(file_path)}, ensure_ascii=False),
+               "--file", f"file={file_path}"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout)
+        try:
+            payload = json.loads(proc.stdout or proc.stderr)
+        except json.JSONDecodeError as e:
+            raise FeishuError(f"上传文件失败：{(proc.stderr or proc.stdout)[:200]}") from e
+        file_key = (payload.get("data") or {}).get("file_key")
+        if proc.returncode != 0 or not file_key:
+            raise FeishuError(f"上传文件失败：{(payload.get('error') or {}).get('message') or payload.get('msg')}")
+        body: dict[str, Any] = {"msg_type": "file", "content": json.dumps({"file_key": file_key})}
+        if in_thread:
+            body["reply_in_thread"] = True
+        return self._api("POST", f"/open-apis/im/v1/messages/{message_id}/reply", data=body)["message_id"]
+
     def get_message(self, message_id: str) -> dict[str, Any] | None:
         data = self._api("GET", f"/open-apis/im/v1/messages/{message_id}")
         items = data.get("items") or []
@@ -187,6 +206,32 @@ class LarkCliFeishu:
 
     def chat_messages(self, chat_id: str, start_ts: int, end_ts: int, limit: int = 50) -> list[dict[str, Any]]:
         return self._list("chat", chat_id, limit, {"start_time": str(start_ts), "end_time": str(end_ts)})
+
+    def missed_messages(self, chat_id: str, chat_type: str, start_ts: int, end_ts: int) -> list[dict[str, Any]]:
+        """补收用：这段时间的全部消息（一直翻到最后一页），转成和长连接事件一样的格式（保留图片和文件的 key），
+        只要人发的、没撤回的。"""
+        from .feishu_native import normalize_message as from_event
+        params = {"container_id_type": "chat", "container_id": chat_id, "sort_type": "ByCreateTimeAsc",
+                  "page_size": "50", "start_time": str(start_ts), "end_time": str(end_ts)}
+        out: list[dict[str, Any]] = []
+        while True:
+            data = self._api("GET", "/open-apis/im/v1/messages", params=params)
+            for item in data.get("items") or []:
+                sender = item.get("sender") or {}
+                if item.get("deleted"):
+                    continue
+                msg = from_event({"event": {
+                    "sender": {"sender_type": sender.get("sender_type"), "sender_id": {"open_id": sender.get("id")}},
+                    "message": {**{k: item.get(k, "") for k in ("message_id", "parent_id", "root_id")},
+                                "chat_id": chat_id, "chat_type": chat_type, "message_type": item.get("msg_type"),
+                                "content": (item.get("body") or {}).get("content"), "create_time": item.get("create_time"),
+                                "mentions": item.get("mentions")}}})
+                if msg:
+                    out.append(msg)
+            if not data.get("has_more") or not data.get("page_token"):
+                break
+            params["page_token"] = data["page_token"]
+        return out
 
     def thread_messages(self, thread_id: str, limit: int = 50) -> list[dict[str, Any]]:
         return self._list("thread", thread_id, limit)
@@ -304,6 +349,9 @@ class ConsoleFeishu:
     def reply_image(self, message_id: str, image_path: str, in_thread: bool = False) -> str:
         return self._out("图片", message_id, image_path)
 
+    def reply_file(self, message_id: str, file_path: str, in_thread: bool = False) -> str:
+        return self._out("文件", message_id, file_path)
+
     def send_chat_text(self, chat_id: str, text: str) -> str:
         return self._out("群消息", chat_id, text)
 
@@ -403,6 +451,11 @@ class FakeFeishu:
 
     def search_messages(self, query: str, start_ts: int, end_ts: int, limit: int = 20) -> list[dict[str, Any]]:
         return [m for m in self.history if query in m["text"]][:limit]
+
+    def reply_file(self, message_id: str, file_path: str, in_thread: bool = False) -> str:
+        mid = self._next("om")
+        self.sent.append({"type": "file", "reply_to": message_id, "path": file_path, "message_id": mid})
+        return mid
 
     def reply_image(self, message_id: str, image_path: str, in_thread: bool = False) -> str:
         mid = self._next("om")

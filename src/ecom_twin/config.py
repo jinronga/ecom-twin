@@ -343,7 +343,9 @@ def settings_from_raw(raw: dict) -> Settings:
 # 底座 CLI 自己登录要用的变量：.env 里就算写了也不能从 agent 环境里拿掉，否则底座起不来
 _RUNTIME_AUTH_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "OPENAI_", "CODEX_", "CURSOR_", "OPENCODE_")
 # ecom-twin 自己的密钥，不在 .env 里（比如直接 export 的）也要拿掉
-_KNOWN_SECRETS = ("MIAOSHOU_APP_KEY", "MIAOSHOU_APP_SECRET", "FEISHU_APP_ID", "FEISHU_APP_SECRET")
+# 控制台令牌能批提案，更不能让 agent 拿到：否则它能自己批自己的
+_KNOWN_SECRETS = ("MIAOSHOU_APP_KEY", "MIAOSHOU_APP_SECRET", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
+                  "ECOM_TWIN_CONSOLE_TOKEN", "ECOM_TWIN_CONSOLE_REVIEW_TOKEN")
 
 
 def agent_hidden_env(path: str | Path | None = None) -> set[str]:

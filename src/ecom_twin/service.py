@@ -12,6 +12,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,16 +31,16 @@ def _domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def plist_content(config: str | None = None, python: str | None = None) -> dict[str, Any]:
+def plist_content(config: str | None = None, python: str | None = None, local: bool = False) -> dict[str, Any]:
     args = [python or sys.executable, "-m", "ecom_twin.cli"] + (["--config", str(Path(config).resolve())] if config else [])
     path = os.pathsep.join(dict.fromkeys([*os.environ.get("PATH", "").split(os.pathsep), *EXTRA_PATH]))
     env = {"PATH": path, "PYTHONUNBUFFERED": "1"}
-    for key in ("ECOM_TWIN_HOME", "ECOM_TWIN_RESOURCES"):  # 指定过数据 / 资源目录的，常驻进程也要用同一份
+    for key in ("ECOM_TWIN_HOME", "ECOM_TWIN_RESOURCES", "PYTHONDONTWRITEBYTECODE"):  # 指定过数据 / 资源目录的，常驻进程也要用同一份
         if os.environ.get(key):
             env[key] = os.environ[key]
     return {
         "Label": LABEL,
-        "ProgramArguments": args + ["serve"],
+        "ProgramArguments": args + ["serve"] + (["--local"] if local else []),
         "WorkingDirectory": str(DATA_HOME if DATA_HOME != RESOURCE_ROOT else RESOURCE_ROOT),
         "EnvironmentVariables": env,
         "RunAtLoad": True,
@@ -52,10 +53,10 @@ def plist_content(config: str | None = None, python: str | None = None) -> dict[
     }
 
 
-def install(config: str | None = None, plist: Path = PLIST) -> Path:
+def install(config: str | None = None, plist: Path = PLIST, local: bool = False) -> Path:
     """写 LaunchAgent 配置（内容没变就不动）。"""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    data = plistlib.dumps(plist_content(config))
+    data = plistlib.dumps(plist_content(config, local=local))
     plist.parent.mkdir(parents=True, exist_ok=True)
     if not plist.exists() or plist.read_bytes() != data:
         plist.write_bytes(data)
@@ -75,6 +76,21 @@ def start(config: str | None = None, run: Runner = subprocess.run, plist: Path =
     if result.returncode != 0:
         raise RuntimeError(f"启动失败：{(result.stderr or result.stdout).strip()}")
     return "常驻服务已启动，登录后会自动运行，异常退出会自动拉起"
+
+
+def reload(config: str | None = None, run: Runner = subprocess.run, plist: Path = PLIST, local: bool = False) -> str:
+    """换了版本、位置或模式：先卸下旧的再装新的。restart 只重启进程，launchd 还按旧的那份配置跑。"""
+    install(config, plist, local)
+    if _loaded(run):
+        run(["launchctl", "bootout", f"{_domain()}/{LABEL}"], capture_output=True, text=True)
+        for _ in range(50):  # 卸载要等旧进程退出，没退完就装会报错
+            if not _loaded(run):
+                break
+            time.sleep(0.2)
+    result = run(["launchctl", "bootstrap", _domain(), str(plist)], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"启动失败：{(result.stderr or result.stdout).strip()}")
+    return "常驻服务已换新并启动"
 
 
 def stop(run: Runner = subprocess.run) -> str:
