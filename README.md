@@ -105,7 +105,7 @@ tiktok:7300 的买家问：Where is my package? 帮我起草英文回复。
 
 ## 安装
 
-有两种装法，选一种就行。
+可以直接从源码运行，也可以打包成 macOS App。
 
 ### 装成 App（macOS，给不用命令行的人）
 
@@ -124,10 +124,6 @@ python3 packaging/build_app.py     # 需要 uv 和 Xcode 命令行工具，产�
 **卸载**：菜单里先选「停掉任务服务」，再退出，把 App 拖进废纸篓。数据留在 `~/Library/Application Support/EcomTwin/`，不要了可以自己删。
 
 包里自带 Python 和依赖，只能在和打包机同一种芯片的 Mac 上用。`memory/` 里有自己店铺的内容时会拒绝打包，免得发给别人。有证书的加 `--sign "Developer ID Application: …"`，公证要另外做。
-
-### 从源码运行
-
-见下面的[快速开始](#快速开始)。
 
 ## 工作原理
 
@@ -248,18 +244,3 @@ Noon 数据中心只读取负责人导入的本地 CSV，不请求 Noon 网站�
 | [skills/](skills/) | 项目内的业务 SOP |
 
 从源码运行时，配置和数据默认保存在仓库内：`.env` 放凭证，`config/settings.toml` 放主配置，`config/settings.console.toml` 保存控制台覆盖项，`data/` 放数据库、日志和任务附件。详细位置与覆盖顺序见[接入指南](docs/接入指南.md#配置和数据位置)。
-
-不提供现成的 DMG，可以自己打。Codex、Claude Code 是主要适配目标；Cursor Agent、OpenCode 已有适配器，仍需真实环境验证。日报依赖 ERP 表格导入，尚未接入各平台的实时数据。第三方选品 API 只提供配置入口，没有绑定具体服务商。
-
-## 开发
-
-`main` 为主分支，`develop` 为开发分支。核心代码在 `src/ecom_twin/`：消息入口和调度负责建单、续跑；`runtime/` 调用 Agent CLI；`mcp_server.py` 提供业务工具；提案、审批和执行分别由对应模块处理。任务和审计记录存入 SQLite，业务记忆存为 Markdown。
-
-```bash
-.venv/bin/python -m pytest -q
-git diff --check
-```
-
-测试覆盖任务路由、上下文、审批、记忆、工具权限、飞书错误处理和截图交付等。部分取证测试需要 Chrome，未安装时会跳过；测试通过不能代替真实平台验收。修改任务行为时，需同时检查新建任务、引用回复和旧会话续跑。
-
-提交前检查差异：`.env`、`config/settings.toml` 和 `data/` 已被 Git 忽略；`config/settings.console.toml` 需自行确保留在本机。`memory/` 中有受跟踪的模板，不要提交实际客户信息。问题反馈附脱敏后的错误码、运行时版本和复现步骤，原始运行记录可能包含任务输入或工具参数，不要直接上传。
